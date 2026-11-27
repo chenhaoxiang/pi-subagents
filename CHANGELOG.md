@@ -29,6 +29,7 @@
 - A child with `acceptanceRole: "read-only"` and an `output` path was told to write the file itself whenever it had `bash`, an MCP server or an extension tool the runtime doesn't list as read-only (for example a code-search tool). Without a write tool it either failed or replied with an apology, which was then saved into the file. A read-only child is now always told to return the artifact in its final reply, which the runtime saves to the path. Thanks to [@srobroek](https://github.com/srobroek) for the report (#3349).
 - A workflow child with a literal absolute `cwd` or `agentScope` could be accepted with an unknown agent name, only to fail in the background. When the lookup directory and scope are known, the workflow now reports the unknown agent before launching any child. Thanks to [@codelllc09](https://github.com/codelllc09) for #3376.
 - On Windows, the inspector command for an async run now quotes for the pane's own shell. A Herdr pane running Git Bash received the PowerShell form `& "node.exe" …` and failed with `syntax error near unexpected token '&'`, so the inspector never started (#3306 fixed only the project pane). Thanks to [@mystery4f](https://github.com/mystery4f) for #3370.
+- If `status` cannot list runs while a child is waiting for an answer, it now reports the listing error and the question. Previously the question replaced the error and `status` appeared to succeed. Thanks to [@codelllc09](https://github.com/codelllc09) for #3379.
 
 ## [0.90.0-fork.3] - 2026-11-27
 
