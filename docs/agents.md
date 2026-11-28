@@ -617,6 +617,18 @@ Use `subagentOnlyExtensions` when a custom extension tool should exist only insi
 
 To apply a shared extension policy to every agent that does not declare its own, set `subagents.defaultExtensions` for an ambient-disabling allowlist or `subagents.defaultSubagentOnlyExtensions` for child-only paths that preserve ambient discovery (see [configuration.md](configuration.md)).
 
+A guard extension installed in the parent, such as a `tool_call` hook that blocks `git reset --hard` or reads of secret files, protects background children, because they load ambient extensions, but not foreground children, which load none of them. To keep the guard on in every child, builtins included, add its path to `subagents.defaultSubagentOnlyExtensions`. For a package, use the path `pi list` prints under it; a background child then loads the same file once, not a second copy:
+
+```json
+{
+  "subagents": {
+    "defaultSubagentOnlyExtensions": ["/home/me/.pi/agent/npm/node_modules/cc-safety-net"]
+  }
+}
+```
+
+An agent with its own `subagentOnlyExtensions` (frontmatter or `agentOverrides`) does not get the default, so list the guard there too.
+
 Before the first model turn, the child runtime compares every explicit tool name with Pi's final filtered registry. A missing provider fails the run with the unavailable names and concrete `subagentOnlyExtensions`/`extensions` guidance, instead of letting a direct or chained child silently continue without its requested tools.
 
 #### Keep a guard in every child
