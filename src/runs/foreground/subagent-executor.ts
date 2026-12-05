@@ -130,7 +130,7 @@ import { handleInspectorAction, INSPECTOR_ACTIONS } from "../../inspectors/actio
 import { getInspectorPlugins } from "../../inspectors/plugins.ts";
 import { handleHerdrProjectPaneAction, HERDR_PROJECT_PANE_ACTIONS } from "../../inspectors/herdr/project-panes.ts";
 import { previewSimpleWorkflowRun, runWorkflowScript, validateWorkflowScript, WorkflowScriptError, type WorkflowChildSettledNotification, type WorkflowLanePlan, type WorkflowReceiptResumeReference, type WorkflowScriptChildResult, type WorkflowScriptTraceEntry, type WorkflowSteerOptions, type WorkflowSteerResult } from "../../workflows/scripted-workflow.ts";
-import { formatIncrementalChildCompletion, incrementalChildCompletionTriggersTurn } from "../background/notify.ts";
+import { formatIncrementalChildCompletion, scheduledCompletionTriggersTurn } from "../background/notify.ts";
 import { COMPLETION_ACTION, STATUS_ACTION } from "../../shared/parent-wake.ts";
 import { appendWorkflowChildJournal, claimedWorkflowRunRefusal, findWorkflowReuseSource, matchWorkflowReuse, readNamedWorkflowReuseSource, WORKFLOW_RUNTIME_REPLACED_STOP_NOTICE, workflowChildFingerprint, workflowScriptDigest, workflowStopCause } from "../../workflows/workflow-reuse.ts";
 import { claimWorkflowResume, recordWorkflowResumeRefusal, releaseWorkflowResumeClaim, resumedRunStarted } from "../../workflows/workflow-resume-claim.ts";
@@ -2741,35 +2741,21 @@ function canonicalizeAgentName(name: string, agents: AgentConfig[], diagnostics:
 	return { name: resolved.agent.name };
 }
 
-// Mirrors child launch: a workflow child without its own cwd/agentScope discovers agents at the workflow cwd and scope, and one with either discovers them there.
+// Mirrors child launch: workflow children without their own cwd/agentScope discover agents at the workflow cwd and scope.
 function workflowValidationOptions(deps: ExecutorDeps, params: SubagentParamsLike, runtimeCwd: string, parentModelProvider: () => string | undefined): Parameters<typeof validateWorkflowScript>[1] {
 	const cwd = resolveRequestedCwd(runtimeCwd, params.cwd);
 	const scope = resolveExecutionAgentScope(params.agentScope);
-	const discovered = new Map<string, ReturnType<ExecutorDeps["discoverAgents"]>>();
+	let discovered: ReturnType<ExecutorDeps["discoverAgents"]> | undefined;
 	// Validation reports every bad agent name; only the first one carries the agent list.
 	let listedAgents = false;
-	const discover = (atCwd: string, atScope: AgentScope) => {
-		const key = JSON.stringify([atCwd, atScope]);
-		let found = discovered.get(key);
-		if (!found) {
-			found = deps.discoverAgents(atCwd, atScope, parentModelProvider());
-			discovered.set(key, found);
-		}
-		return found;
-	};
 	return {
 		maxSubagentSpawnsPerRun: params.maxSubagentSpawnsPerRun ?? resolveMaxSubagentSpawnsPerRun(deps.config.maxSubagentSpawnsPerRun),
-		agentNameError: (name, child) => {
-			const childScope = child.agentScope === undefined ? scope : resolveExecutionAgentScope(child.agentScope);
-			// Mirrors resolveWorkflowChildLocalCwd: a child whose agent is a placed (machine) agent keeps the workflow cwd.
-			const childCwd = child.cwd === undefined || resolveAgentName(name, discover(cwd, childScope).agents).agent?.machine !== undefined
-				? cwd
-				: child.cwd;
-			const atChild = discover(childCwd, childScope);
-			const { agents } = atChild;
+		agentNameError: (name) => {
+			discovered ??= deps.discoverAgents(cwd, scope, parentModelProvider());
+			const { agents } = discovered;
 			const resolved = resolveAgentName(name, agents);
-			if (resolved.agent || resolved.error) return canonicalizeAgentName(name, agents, atChild.agentDiagnostics, diagnosticContextFromDiscovery(atChild, childCwd, childScope)).error;
-			const disabled = atChild.disabledAgents?.includes(name.trim()) === true;
+			if (resolved.agent || resolved.error) return canonicalizeAgentName(name, agents, discovered.agentDiagnostics, diagnosticContextFromDiscovery(discovered, cwd, scope)).error;
+			const disabled = discovered.disabledAgents?.includes(name.trim()) === true;
 			const suggestion = disabled ? undefined : suggestAgentName(name, agents);
 			const problem = disabled ? `Agent '${name}' is disabled by a settings override.` : `Unknown agent '${name}'.${suggestion ? ` Did you mean '${suggestion}'?` : ""}`;
 			if (listedAgents) return problem;
@@ -6633,7 +6619,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 									workflowRunning: notification.workflowRunning,
 								});
 								try {
-									const triggerTurn = incrementalChildCompletionTriggersTurn(notification, requestParams.scheduleOrigin);
+									const triggerTurn = notification.workflowRunning && notification.outcome === "completed"
+									? false
+									: scheduledCompletionTriggersTurn(requestParams.scheduleOrigin, notification.outcome);
 									const content = formatIncrementalChildCompletion(notification);
 									(deps.parentWake ?? deps.pi).sendMessage(
 										{
@@ -7563,8 +7551,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				const hasDirectoryTarget = Boolean(paramsWithResolvedCwd.dir);
 				const targetLabel = action === "debug.run" ? "Debug run" : formatStatusTargetLabel(paramsWithResolvedCwd, targetRunId);
 				const withBudget = (result: AgentToolResult<Details>) => {
-					// An error is not a status payload.
-					const budgeted = result.isError ? result : withSpawnBudgetStatus(result, deps.state, deps.config, deps.state.currentSessionId);
+					const budgeted = withSpawnBudgetStatus(result, deps.state, deps.config, deps.state.currentSessionId);
 					return {
 						...budgeted,
 						content: budgeted.content.map((item, index) => index === 0 && item.type === "text"

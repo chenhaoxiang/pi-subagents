@@ -1090,7 +1090,7 @@ describe("native supervisor channel", () => {
 		try {
 			channel.start();
 			assert.deepEqual(sent.map((message) => message.details?.id).sort(), [beforeAsk, launchedHereAsk].sort());
-			await assert.rejects(() => channel.runParentAction({ action: "reply", replyTo: afterAsk, message: "Not mine" }));
+			await assert.rejects(() => tools.get(NATIVE_SUPERVISOR_TOOL_NAME)!.execute("reply", { action: "reply", replyTo: afterAsk, message: "Not mine" }));
 			assert.equal(fs.existsSync(replyFile(afterRun, afterAsk)), false);
 		} finally {
 			channel.dispose();

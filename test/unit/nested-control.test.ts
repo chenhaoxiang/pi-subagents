@@ -257,8 +257,7 @@ describe("nested control routing", () => {
 
 			const missed = await createExecutor(state).execute("status-missed", { action: "status", id: "no-such-run" }, new AbortController().signal, undefined, ctx(root));
 			assert.equal(missed.isError, true);
-			assert.match(text(missed), /^Status target: run no-such-run\nAsync run not found for 'no-such-run'\. No run matches that id or prefix\./);
-			assert.doesNotMatch(text(missed), /Spawn budget|Active async capacity/);
+			assert.match(text(missed), /^Status target: run no-such-run\nSpawn budget:.*\nActive async capacity:.*\nAsync run not found for 'no-such-run'\. No run matches that id or prefix\./);
 			for (const hasUI of [false, true]) {
 				const implicit = await createExecutor(state).execute("implicit-transcript", { action: "status", view: "transcript" }, new AbortController().signal, undefined, { ...ctx(root), hasUI });
 				assert.equal(implicit.isError, undefined);
@@ -299,8 +298,8 @@ describe("nested control routing", () => {
 			// This run has no sessionId, so the transcript view is an ownership error: labeled, but with no budget or capacity lines.
 			const transcript = await executor.execute("transcript-dir", { action: "status", dir: asyncDir, view: "transcript" }, new AbortController().signal, undefined, ctx(root));
 			assert.equal(transcript.isError, true);
-			assert.ok(text(transcript).startsWith(`Transcript target: dir ${asyncDir}\nTranscript view is only available for async runs owned by the current session.`), text(transcript));
-			assert.doesNotMatch(text(transcript), /Spawn budget|Active async capacity|Live foreground transcript/);
+			assert.match(text(transcript), new RegExp(`^Transcript target: dir ${asyncDir}\\nSpawn budget:.*\\nActive async capacity:.*\\nTranscript view is only available for async runs owned by the current session\\.`));
+			assert.doesNotMatch(text(transcript), /Live foreground transcript/);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 			fs.rmSync(asyncDir, { recursive: true, force: true });
@@ -331,7 +330,7 @@ describe("nested control routing", () => {
 
 			const missed = await lookup("shared-absent");
 			assert.equal(missed.isError, true);
-			assert.equal(text(missed), "Status target: run shared-absent\nAsync run not found for 'shared-absent'. No run matches that id or prefix. Use the run id from the launch reply.");
+			assert.equal(text(missed), "Status target: run shared-absent\nSpawn budget: unlimited\nActive async capacity: 0/unlimited used\nAsync run not found for 'shared-absent'. No run matches that id or prefix. Use the run id from the launch reply.");
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}

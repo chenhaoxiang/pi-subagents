@@ -23,7 +23,7 @@ Applies only to chenhaoxiang/pi-subagents. The community project remains [nicoba
 
 ## Baseline for this release
 
-Candidate `0.90.0-fork.1` integrates community 0.90.0 while retaining the maintained fork's heterogeneous-model fallback, idle-timeout, runner/host compatibility, UNKNOWN reconciliation and fail-closed recovery behavior. It preserves the 0.89.0-fork.4 Herdr/native-placement ownership fixes and does not migrate live sessions, wait stores or missions during source synchronization.
+Candidate `0.91.0-fork.1` integrates selected community 0.91 changes while retaining the maintained fork's heterogeneous-model fallback, idle-timeout, runner/host compatibility, UNKNOWN reconciliation and fail-closed recovery behavior. It preserves the 0.89.0-fork.4 Herdr/native-placement ownership fixes and does not migrate live sessions, wait stores or missions during source synchronization.
 
 Previous release **0.89.0-fork.4** (`c703c928b8ac4d248d342ae201f1887a60dd7ccd`) is unchanged. Continue to enforce wait-record v2 and mission schema 2 coexistence boundaries. Do not delete retained fork copies or replay UNKNOWN work.
 
@@ -40,7 +40,7 @@ Previous release **0.89.0-fork.4** (`c703c928b8ac4d248d342ae201f1887a60dd7ccd`) 
 
 ## Installation
 
-See [the 0.90.0 maintenance record](maintenance/2026-11-23-community-0.90.0.md) for this candidate's exact source, validation and release/install boundaries.
+See [the 0.91.0 maintenance record](maintenance/2026-11-23-community-0.90.0.md) for this candidate's exact source, validation and release/install boundaries.
 
 Prefer the pinned git command in README. For offline/artifact installs, download the three release assets into a temporary directory, verify the checksums, then extract the package into a permanent user-owned package directory and run `pi install /absolute/path/to/package`. Do not leave an active install under a temporary release directory. Restart Pi after this upgrade; disk updates do not replace code already loaded by an active session. Let active work finish before restarting.
 
