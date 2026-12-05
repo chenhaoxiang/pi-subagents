@@ -12,7 +12,7 @@
 
 <https://github.com/chenhaoxiang/pi-subagents>
 
-源码候选 `0.90.0-fork.1` 集成社区 0.90.0，同时保留我方 fork 的异构模型 fallback、idle timeout、runner/宿主兼容、UNKNOWN 对账和 fail-closed 恢复语义；并保留 0.89.0-fork.4 的 Herdr/原生放置传输归属修复。源码同步不会迁移现有会话、等待记录或任务状态。
+源码候选 `0.91.0-fork.1` 集成社区 0.91 兼容修复，同时保留我方 fork 的异构模型 fallback、idle timeout、runner/宿主兼容、UNKNOWN 对账和 fail-closed 恢复语义；并保留 0.89.0-fork.4 的 Herdr/原生放置传输归属修复。源码同步不会迁移现有会话、等待记录或任务状态。
 
 ## 发布版本与分支约定
 
@@ -25,7 +25,7 @@
 安装现有固定发布版本（不是尚未发布的源码候选）：
 
 ```bash
-pi install git:github.com/chenhaoxiang/pi-subagents@v0.89.0-fork.4
+pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.1
 ```
 
 [GitHub Releases](https://github.com/chenhaoxiang/pi-subagents/releases) 提供可安装的包、来源清单和 `SHA256SUMS` 校验文件；这不是向上游作者的 npm 命名空间发布。发布及制品安装流程见[维护说明](docs/releasing.md)。
@@ -44,7 +44,7 @@ pi install git:github.com/chenhaoxiang/pi-subagents@main
 
 ## Fork 专属能力
 
-fork 集成社区 `0.90.0` 能力（fork-copy 清理边界见上），并额外维护：
+fork 集成社区 `0.91` 兼容修复（fork-copy 清理边界见上），并额外维护：
 
 - **受保护的异构模型 fallback**：只有在子 Agent 尚未产生工具副作用前发生 provider/model 失败时，才推进显式 fallback 链或内置模型池；每次尝试都会保留为证据；
 - **基于活动的 `idleTimeoutMs`**：前台和后台子 Agent 的流式输出及工具生命周期活动会续期；它不是墙钟总时长上限；

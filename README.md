@@ -12,11 +12,11 @@ This repository is the maintained fork at:
 
 <https://github.com/chenhaoxiang/pi-subagents>
 
-Candidate `0.90.0-fork.1` integrates community 0.90.0 while retaining the maintained fork's heterogeneous-model fallback, idle-timeout, runner/host compatibility, UNKNOWN reconciliation and fail-closed recovery behavior. It preserves the 0.89.0-fork.4 Herdr/native-placement ownership fixes and does not migrate live sessions, wait stores or missions during source synchronization.
+Candidate `0.91.0-fork.1` integrates selected community 0.91 changes while retaining the maintained fork's heterogeneous-model fallback, idle-timeout, runner/host compatibility, UNKNOWN reconciliation and fail-closed recovery behavior. It preserves the 0.89.0-fork.4 Herdr/native-placement ownership fixes and does not migrate live sessions, wait stores or missions during source synchronization.
 
 ## Releases and branch policy
 
-The previous published release **0.89.0-fork.4** remains the installation and rollback baseline until this candidate completes review, CI and separate fixed-release publication.
+The previous published release **0.90.0-fork.3** remains the installation and rollback baseline until this candidate completes review, CI and separate fixed-release publication.
 
 - `main`: our maintained integration and release branch, including fork fixes.
 - `upstream-main`: an exact mirror of the community's `main`, with no fork commits. Never install from this branch.
@@ -25,7 +25,7 @@ The previous published release **0.89.0-fork.4** remains the installation and ro
 Install the existing reproducible release (not the unpublished source candidate):
 
 ```bash
-pi install git:github.com/chenhaoxiang/pi-subagents@v0.89.0-fork.4
+pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.1
 ```
 
 [GitHub Releases](https://github.com/chenhaoxiang/pi-subagents/releases) include the installable package tarball, a provenance manifest, and `SHA256SUMS`. These GitHub releases are not npm publications under the upstream author's namespace. See [release maintenance](docs/releasing.md) for asset installation and future releases.
@@ -46,7 +46,7 @@ After installation, **restart Pi** to load the new runtime. Disk installation do
 
 ## Fork-specific behavior
 
-The fork integrates the community `0.90.0` functionality (with the fork-copy cleanup boundary above) and adds or maintains:
+The fork integrates the selected community `0.91` fixes (with the fork-copy cleanup boundary above) and adds or maintains:
 
 - **Guarded heterogeneous model fallback** for native Pi children. Explicit fallback chains and the built-in pool advance only for provider/model failures that occur before child tool activity; each attempt remains visible as evidence.
 - **Activity-based `idleTimeoutMs`** for foreground and background children. Stream and tool lifecycle activity resets the inactivity window; this is not a wall-clock runtime cap.

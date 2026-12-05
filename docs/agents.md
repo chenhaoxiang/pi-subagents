@@ -243,12 +243,12 @@ You can override selected agent fields without copying the whole agent. Override
 }
 ```
 
-Supported override fields: `description`, `advertise`, `machine`, `output`, `outputMode`, `defaultReads`, `model`, `defaultProvider`, `thinking`, `systemPromptMode`, `inheritProjectContext`, `inheritGlobalContext`, `inheritSkills`, `defaultContext`, `acceptanceRole`, `disabled`, `skills`, `tools`, and `systemPrompt`.
+Supported override fields: `description`, `machine`, `output`, `outputMode`, `defaultReads`, `model`, `defaultProvider`, `fast`, `thinking`, `systemPromptMode`, `inheritProjectContext`, `inheritGlobalContext`, `inheritSkills`, `defaultContext`, `acceptanceRole`, `disabled`, `systemPrompt`, `skills`, `tools`, `excludeTools`, `allowNestedSubagents`, `allowedAgents`, `extensions`, `subagentOnlyExtensions`, `mutationTools`, and `toolBudget`.
 
 `launcher` is not a supported override field, and an override that sets it is rejected. To run a builtin under a launcher, copy it into a user agent file (for example with `eject`) and set `launcher` there.
 
 - `description` replaces the discovered description for builtin and custom agents, which lets list output show deployment-specific routing or model metadata.
-- Use `output: false`, `defaultReads: false`, `defaultContext: false`, `acceptanceRole: false`, or `machine: false` to clear an inherited value.
+- Use `output: false`, `defaultReads: false`, `defaultContext: false`, `acceptanceRole: false`, `machine: false`, `extensions: false`, or `subagentOnlyExtensions: false` to clear an inherited value.
 - Use `tools: "inherit"` when that one role should omit its bundled or frontmatter tool allowlist and receive Pi's normal builtins (plus ambient extensions when it runs as a background child).
 - Project overrides beat user overrides field by field: a project override replaces only the fields it sets, and fields set only in the user override still apply.
 - Matching package, user, and project agents also receive override fields, which replace the same fields declared in their frontmatter. This lets a shared agent keep its persona while local settings choose the effective model, context, tools, or other supported options.
@@ -390,15 +390,9 @@ Some sandboxes, such as nono's broker mode, start the runner in a separate proce
 - A launcher controls where the child runs, not where its output goes. Results, transcripts, and files the child writes in shared directories are visible to the parent as usual.
 - A launcher that submits the work elsewhere and returns immediately is not supported, because the runner must keep running and share files with the parent. For runs on another machine, use `machine:` with Herdr.
 
-## Parent prompt discovery
+## Parent discovery
 
-Set `advertise: true` in a specialist's agent file frontmatter for parent-prompt discovery, or in `subagents.agentOverrides.<name>.advertise` when the definition must stay untouched. When the `subagent` tool is active, pi-subagents adds an agent-owned catalog of names and descriptions to the parent system prompt. Disabled agents and agents excluded by the current capability ceiling are omitted. Advertisement is not supported through runtime registration.
-
-Advertisement is opt-in discovery, not automatic routing. The catalog is sorted by name and limited to 16 agents and 12,288 total rendered UTF-8 bytes, including XML escaping, instructions, and omission counts. Descriptions are capped at 512 UTF-8 bytes before escaping. Entries that cannot fit are omitted; canonical agent names are never truncated. The parent does not need a `list` call before launching an advertised agent: a launch that names an unknown or disabled agent fails with the available agents, and an external CLI agent's runner is checked by preflight when it launches.
-
-The file catalog snapshot refreshes at session start/reload and after extension-owned agent-management mutations. External file or settings edits require `/reload`; ordinary turns do not poll the filesystem. Tool availability and capability-ceiling filtering are checked in memory on every prompt. A failed management-triggered refresh withdraws the catalog until a successful refresh, without changing the persisted mutation's result.
-
-The catalog is sent as Pi's `advertised_subagents` prompt section. When it changes mid-session, Pi appends it as a small system message instead of changing the system prompt, so the provider prompt cache is kept. This only works if no other loaded extension returns a replacement `systemPrompt` from `before_agent_start`; in that case Pi folds section changes back into the system prompt and the cache is lost for that request. A resumed session keeps the catalog introduction it already recorded, so a pi-subagents upgrade that rewords the introduction does not change the section; the entries always reflect the current agents.
+Every enabled agent appears in the guide, the `subagent` tool's first reply in a session, with a short summary from its description; an `<agent>-writer` variant shares its base agent's line. A launch that names an unknown or disabled agent fails with the available agents, and `subagent({ action: "list" })` lists them.
 
 ## Prompt assembly
 
@@ -428,7 +422,6 @@ name: scout
 # Optional: registers this as code-analysis.scout while preserving name: scout
 package: code-analysis
 description: Fast codebase recon
-advertise: true
 aliases: explorer, code-scout
 tools: read, grep, find, ls, bash, mcp:chrome-devtools
 excludeTools: bash
@@ -467,12 +460,11 @@ tools:
   - mcp:github/search_repositories
 ```
 
-### Field notes
+Field notes:
 
 | Field | Notes |
 |-------|-------|
 | `package` | Optional package identifier. A file with `name: scout` and `package: code-analysis` registers as `code-analysis.scout`; serialization keeps `name` and `package` separate. |
-| `advertise` | Set `true` to include this agent's name and description in the parent system prompt when the `subagent` tool is active. Defaults to `false`. |
 | `aliases` | Optional comma-separated or block-list names that resolve to this agent for selection and explicit `agent` and task inputs. Runtime status, persistence, and config still use the canonical `name`. Exact canonical names take precedence over aliases, and alias collisions between distinct canonical agents fail as ambiguous. |
 | `tools` | Strict child tool allowlist. Named extension tools must also have their provider loaded. `mcp:` entries select direct MCP tools from `pi-mcp-adapter` when it is installed, and from Pi's built-in MCP otherwise. |
 | `excludeTools` | Optional child tool deny-list applied after normal tool resolution. With an explicit `tools` allowlist, matching names are removed; when `tools` is omitted, the names are excluded from the child session's default tool set. Unknown names are ignored by Pi without making the agent definition invalid. |
@@ -481,7 +473,6 @@ tools:
 | `extensions` | Omitted means a background child loads the parent's ambient extensions; empty means no ambient extensions; list values load exactly those extensions. Foreground children never load ambient extensions, so for them only listed values apply. |
 | `subagentOnlyExtensions` | Extension paths loaded only in this agent's child sessions. Tools registered there are unavailable to the main agent unless also installed through normal Pi extension configuration. |
 | `model` | Default model. Bare ids prefer the current provider when possible, then unique registry matches. On the two Claude Code adapters this is Claude Code's own alias or id, and a trailing `:level` picks the effort. |
-| `fallbackModels` | Optional ordered backup models for native Pi children. When omitted, the runtime uses the heterogeneous priority pool. Automatic switching only occurs for provider/model failures before child tool activity; tool failures and post-tool failures remain terminal. External runners still reject this Pi-only field. |
 | `thinking` | Appended as a `:level` suffix at runtime unless a suffix is already present. On the two Claude Code adapters it becomes `--effort`, and a suffix on `model` wins over it. |
 | `systemPromptMode` | `replace` by default; `append` keeps Pi's base prompt. |
 | `inheritProjectContext` | Keeps or strips inherited repository instruction blocks. |
@@ -494,10 +485,9 @@ tools:
 | `defaultReads` | Files to read before running the agent. |
 | `defaultProgress` | Maintain `progress.md`. |
 | `async` | Default a single-agent launch to background (`true`) or foreground (`false`) when the call omits `async`. Explicit call values and `forceTopLevelAsync` win. |
-| `launcher` | Name of a `runnerLaunchers` entry for background children; the command is defined in user config. |
-| `timeoutMs` | Positive default runtime deadline in milliseconds; foreground launches use 30 minutes when no call or agent value is set. |
-| `idleTimeoutMs` | Positive inactivity window; activity resets it, with no wall-clock cap. Do not combine it with `timeoutMs`/`maxRuntimeMs`; set it on an agent or child, not a top-level composite. |
-| `toolTimeoutMs` | Optional positive integer hard per-tool-call deadline in milliseconds. An explicit call value wins, then this agent default, global `toolTimeoutMs`, and `PI_SUBAGENT_TOOL_TIMEOUT_MS`. When omitted, known-fast built-in tools get a five-minute default; long-running tools get attention notices but no hard default. It does not extend the run-level deadline; `contact_supervisor`, `intercom`, and `bg_wait` are exempt. |
+| `launcher` | Name of a [`runnerLaunchers`](configuration.md#runnerlaunchers) entry that wraps this agent's background runner, such as a sandbox command. Names only; the command itself is defined in user config. See [Sandboxing background children with a launcher](#sandboxing-background-children-with-a-launcher). |
+| `timeoutMs` | Positive integer default runtime deadline in milliseconds for single-agent launches. Foreground launches use 30 minutes when neither the call nor agent provides a timeout; explicit `timeoutMs`/`maxRuntimeMs` and agent defaults win. |
+| `toolTimeoutMs` | Optional positive integer hard per-tool-call deadline in milliseconds. An explicit call value wins, then this agent default, global `toolTimeoutMs`, and `PI_SUBAGENT_TOOL_TIMEOUT_MS`. When omitted, known-fast built-in tools get a five-minute default; long-running tools get attention notices but no hard default. It does not extend the run-level deadline; `contact_supervisor`, `intercom`, and `subagent` are exempt. |
 | `acceptance` | Acceptance default for single-agent launches. Use a scalar level such as `checked` or an inline/block YAML map such as `{ level: "none", reason: "lightweight lookup" }`. Explicit call values win; chain and parallel acceptance remains task/step configuration. |
 | `acceptanceRole` | Optional `read-only` or `writer` role for automatic acceptance inference. When omitted, automatic acceptance uses lightweight attestation; task wording and agent names do not escalate it. This does not grant or revoke tools. With `output`, a `read-only` child is told to return the artifact in its final reply for the runtime to save, instead of writing the file itself. |
 | `mutationTools` | Comma-separated extension tool names treated as mutating activity for runtime diagnostics, long-running-tool status, and timeout recovery. This is diagnostic only and never determines successful completion. List and load each tool through `tools` and its extension provider as usual. |
@@ -627,7 +617,57 @@ Use `subagentOnlyExtensions` when a custom extension tool should exist only insi
 
 To apply a shared extension policy to every agent that does not declare its own, set `subagents.defaultExtensions` for an ambient-disabling allowlist or `subagents.defaultSubagentOnlyExtensions` for child-only paths that preserve ambient discovery (see [configuration.md](configuration.md)).
 
+A guard extension installed in the parent, such as a `tool_call` hook that blocks `git reset --hard` or reads of secret files, protects background children, because they load ambient extensions, but not foreground children, which load none of them. To keep the guard on in every child, builtins included, add its path to `subagents.defaultSubagentOnlyExtensions`. For a package, use the path `pi list` prints under it; a background child then loads the same file once, not a second copy:
+
+```json
+{
+  "subagents": {
+    "defaultSubagentOnlyExtensions": ["/home/me/.pi/agent/npm/node_modules/cc-safety-net"]
+  }
+}
+```
+
+An agent with its own `subagentOnlyExtensions` (frontmatter or `agentOverrides`) does not get the default, so list the guard there too.
+
 Before the first model turn, the child runtime compares every explicit tool name with Pi's final filtered registry. A missing provider fails the run with the unavailable names and concrete `subagentOnlyExtensions`/`extensions` guidance, instead of letting a direct or chained child silently continue without its requested tools.
+
+#### Keep a guard in every child
+
+A guard extension installed in the parent, such as a `tool_call` hook that blocks `git reset --hard` or reads of secret files, protects background children, because they load ambient extensions, but not foreground children, which load none of them. Listing the guard in `subagents.defaultSubagentOnlyExtensions` doesn't keep it on: an agent's own `subagentOnlyExtensions` (frontmatter or `agentOverrides`), or a project's own default, replaces it. To load the guard in every local Pi child, builtins included, register it as a [required host extension](#required-host-extensions). Save this file as `~/.pi/agent/extensions/guard-every-child.ts` and set its two paths from `pi list`: `GUARD` is the guard's extension file (for a package, the file its `package.json` lists under `pi.extensions`), and `PI_SUBAGENTS` is the directory pi-subagents is installed in. A bare `import "pi-subagents/required-child-extensions"` does not resolve from `~/.pi/agent/extensions/`, because Pi installs packages under `~/.pi/agent/npm/node_modules/`.
+
+```ts
+import { createRequire } from "node:module";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+// Paths from `pi list`: the guard's extension file, and the pi-subagents package directory.
+const GUARD = "/home/me/.pi/agent/npm/node_modules/my-guard/index.ts";
+const PI_SUBAGENTS = "/home/me/.pi/agent/npm/node_modules/pi-subagents";
+
+export default function (pi: ExtensionAPI) {
+	let registration: { dispose(): void } | undefined;
+	let failure: string | undefined;
+	pi.on("session_start", async (_event, ctx) => {
+		try {
+			const api = createRequire(`${PI_SUBAGENTS}/package.json`).resolve("pi-subagents/required-child-extensions");
+			const { registerRequiredChildExtensions } = await import(api);
+			registration = registerRequiredChildExtensions({ sessionId: ctx.sessionManager.getSessionId(), extensions: [{ id: "guard", path: GUARD }] });
+			failure = undefined;
+		} catch (error) {
+			failure = `Guard not registered for children: ${(error as Error).message}. Fix the path and restart Pi.`;
+			throw error;
+		}
+	});
+	// Children would start without the guard, so refuse subagent calls instead.
+	pi.on("tool_call", (event) => (failure && event.toolName === "subagent" ? { block: true, reason: failure } : undefined));
+	pi.on("session_shutdown", () => registration?.dispose());
+}
+```
+
+- It fails closed. A guard file that is missing or fails to load when a child starts stops that launch. If the registration itself fails, for example because a path is wrong, Pi shows the extension error at startup and the file refuses every `subagent` tool call until you fix the path and restart Pi; launches from slash commands are not covered by that block.
+- A background child, which also loads ambient extensions, loads the guard file once, not a second copy.
+- A parent session can have only one registration, and a second one throws. To require several guards, list them all in `extensions`. If a guard package registers itself, don't add this file.
+- A guard package can call `registerRequiredChildExtensions` from its own `session_start` handler instead, so its users need no extra file.
+- Children on external CLI runners or other machines can't load the guard. Add `requireForAllRunners: true` to the registration to refuse those launches.
 
 ## Skills
 
@@ -676,17 +716,3 @@ If an agent has an explicit `tools` allowlist and resolved skills, `read` is add
 Missing skills do not fail execution. The result summary shows a warning.
 
 Agent-local `skillPath` candidates never enter Pi's parent/global skills catalog. Pair `inheritSkills: false` with explicit `skills` and `skillPath` when a child should receive only its selected private skills.
-
-## The bundled pi-subagents skill
-
-The package bundles a `pi-subagents` skill that is automatically available to the parent agent when the extension is installed. Availability is not automatic routing or permission to delegate: the parent works directly unless the operator requests delegation in the current request or through applicable user/project instructions. Once authorized, use the smallest bounded child or workflow whose evidence, independent review, specialization, parallelism, or isolation benefit earns its overhead. It is for the orchestrating parent only: fresh child subagents never receive it, and a child's own context is filtered to strip parent-only orchestration instructions. A forked child is the exception: it keeps the history, system prompt, and tool declarations it inherited as the parent sent them, so it sees this skill in the parent's skills list and the parent's subagent catalog. It receives its own instructions, including its subagent boundary, in its task message, and its first request reuses the parent's prompt cache (see [fork context details](tool-reference.md#fork-context-details)).
-
-What it covers:
-
-- **Calls**: the common `subagent` calls, workflow script and resume shapes, and async waiting rules.
-- **Delegation rules**: when to delegate at all, what every child brief contains, one writer per worktree, fresh or forked context, and what to do when a lane fails.
-- **Prompt workflow recipes**: how to apply the packaged techniques directly with `subagent(...)` when the user describes the workflow in natural language instead of invoking a slash command: parallel review, review loop, parallel research, gather-context-and-clarify, parallel cleanup, and oracle consultation.
-- **Orchestration**: splitting work into lanes, review loops, finding disposition, and gate-failure triage.
-- **Lookups**: which `guide` section answers each rarer question, so the skill does not copy this reference.
-
-If you are writing an agent that has been asked to orchestrate subagents, the bundled skill helps it behave correctly without guessing the patterns. If you are a human user, you do not need to read it; the README and prompt shortcuts encode the same workflows in user-facing form.
