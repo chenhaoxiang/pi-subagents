@@ -406,6 +406,7 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 						if (event === "before_agent_start") return () => {};
 						if (event === "session_start") {
 							const wrapped = (sessionEvent: unknown, context: ExtensionContext) => {
+								if (context.ui === undefined || context.ui === null || typeof context.ui !== "object") return handler(sessionEvent as ToolCallEvent, context);
 								const ui = new Proxy(context.ui, {
 									get(uiTarget, uiProp, uiReceiver) {
 										if (uiProp !== "notify") return Reflect.get(uiTarget, uiProp, uiReceiver);
@@ -816,7 +817,7 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 				if (disposedSinceStart()) cancel.abort();
 				const ready = (async () => {
 					try {
-						await builtinMcp.waitForTools(signal, () => loader.getExtensions().errors.find(({ path }) => path === "builtin:mcp")?.error);
+						await builtinMcp.waitForTools(signal, () => "getExtensions" in loader && typeof loader.getExtensions === "function" ? loader.getExtensions().errors.find(({ path }) => path === "builtin:mcp")?.error : undefined);
 						if (disposedSinceStart()) throw new Error("The child session factory was disposed while the child waited for its MCP tools.");
 						if (signal.aborted) throw new Error("The child launch was cancelled while waiting for its MCP tools.");
 						const missing = missingBuiltinMcpTools(session, builtinMcpTools.map(({ name }) => name));
