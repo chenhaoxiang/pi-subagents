@@ -375,7 +375,24 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 			const error = loadError();
 			throw new Error(`Pi's built-in MCP readiness hook did not start in the child session${error ? `: ${error}` : "."}`);
 		}
-		await waitForTools(signal);
+		let polling = true;
+		let timer: NodeJS.Timeout | undefined;
+		const watchLoadError = async (): Promise<void> => {
+			while (polling && !signal.aborted) {
+				const error = loadError();
+				if (error) throw new Error(`Pi's built-in MCP failed to initialize: ${error}`);
+				await new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, 25);
+					timer.unref?.();
+				});
+			}
+		};
+		try {
+			await Promise.race([waitForTools(signal), watchLoadError()]);
+		} finally {
+			polling = false;
+			if (timer) clearTimeout(timer);
+		}
 	} };
 }
 
