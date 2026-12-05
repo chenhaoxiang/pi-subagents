@@ -337,7 +337,14 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 				}
 				if (prop === "on") {
 					return (event: string, handler: ToolCallHandler) => {
-						if (event === "tool_call") toolCallHandlers.push(handler);
+						if (event === "tool_call") {
+							toolCallHandlers.push(handler);
+							return target.on(event as "tool_call", handler);
+						}
+						// Child readiness is driven by the explicit tool_call probe below. Suppress
+						// MCP's prompt-time before_agent_start wait, which otherwise holds a failed
+						// initialization until the unrelated 10-second prompt registration deadline.
+						if (event === "before_agent_start") return () => {};
 						return target.on(event as "tool_call", handler);
 					};
 				}
