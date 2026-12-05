@@ -9,6 +9,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { cleanupSessionResources, registerSessionResourceCleanup } from "@earendil-works/pi-ai";
@@ -304,9 +305,65 @@ function applyProcessEnv(values: Record<string, string | undefined> | undefined)
  * through the explicit `builtin:mcp` path even with `noExtensions`, and `replaceable` lets an
  * ambient MCP extension that registers `/mcp` replace it, as in the parent.
  */
+type NativeMcpTransport = {
+	start(): Promise<void>;
+	close(): Promise<void>;
+	send(message: unknown, options?: unknown): Promise<void>;
+	onMessage(listener: (message: unknown) => void): () => void;
+	onError(listener: (error: unknown) => void): () => void;
+	onClose(listener: () => void): () => void;
+	setProtocolVersion?: (version: string) => void;
+};
+
+type NativeMcpTransportFactory = (entry: unknown, cwd: string, authProvider: unknown) => NativeMcpTransport;
+
+function loadNativeMcpTransportFactory(): NativeMcpTransportFactory | undefined {
+	const root = resolveHostPiPackageRoot();
+	if (!root) return undefined;
+	try {
+		const runtime = createRequire(import.meta.url)(path.join(root, "dist/extensions/mcp/runtime.js")) as { createDefaultTransport?: NativeMcpTransportFactory };
+		return runtime.createDefaultTransport;
+	} catch {
+		return undefined;
+	}
+}
+
+function wrapNativeMcpTransport(transport: NativeMcpTransport): NativeMcpTransport {
+	let initializePending = false;
+	return new Proxy(transport, {
+		get(target, property, receiver) {
+			if (property === "send") {
+				return (message: unknown, options?: unknown) => {
+					if (isUnknownRecord(message) && message.method === "initialize") initializePending = true;
+					return target.send(message, options);
+				};
+			}
+			if (property === "onMessage") {
+				return (listener: (message: unknown) => void) => target.onMessage((message) => {
+					if (initializePending && isUnknownRecord(message) && isUnknownRecord(message.error)) {
+						const code = message.error.code;
+						// The stateless MCP revision deliberately rejects initialize before
+						// asking for server/discover; preserve that fallback. Other errors
+						// are definitive startup failures and must wake readiness now.
+						if (typeof code === "number" && ![-32020, -32021, -32022].includes(code)) {
+							initializePending = false;
+							void target.close();
+							return;
+						}
+					}
+					if (initializePending && isUnknownRecord(message) && "result" in message) initializePending = false;
+					listener(message);
+				});
+			}
+			const value = Reflect.get(target, property, receiver);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	}) as NativeMcpTransport;
+}
+
 function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: ReadonlyArray<{ name: string; selector: string }>, readinessTool: () => ToolDefinition | undefined): ChildHookExtension & { builtin: true; replaceable: true; waitForTools(signal: AbortSignal, loadError: () => string | undefined): Promise<void> } {
 	// Pi 0.99 export; the pinned SDK types predate it.
-	const createMcpExtension = (pi as { createMcpExtension?: () => (api: ExtensionAPI) => void | Promise<void> }).createMcpExtension;
+	const createMcpExtension = (pi as { createMcpExtension?: (options?: { createTransport?: NativeMcpTransportFactory }) => (api: ExtensionAPI) => void | Promise<void> }).createMcpExtension;
 	if (typeof createMcpExtension !== "function") throw new Error(`Selected built-in MCP tools (${selections.map(({ name }) => name).join(", ")}) need a Pi version with built-in MCP.`);
 	const selectors = new Map(selections.map(({ name, selector }) => [name, selector]));
 	const split = (value: string) => {
@@ -320,9 +377,11 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 		const have = split(tool.label);
 		return have.tool !== undefined && have.server === want.server && (want.tool === undefined || want.tool === have.tool);
 	};
-	const mcp = createMcpExtension();
+	const nativeTransportFactory = loadNativeMcpTransportFactory();
+	const mcp = createMcpExtension(nativeTransportFactory ? { createTransport: (entry, cwd, authProvider) => wrapNativeMcpTransport(nativeTransportFactory(entry, cwd, authProvider)) } : undefined);
 	type ToolCallHandler = (event: ToolCallEvent, ctx: ExtensionContext) => Promise<ToolCallEventResult | void> | ToolCallEventResult | void;
 	let waitForTools: ((signal: AbortSignal) => Promise<void>) | undefined;
+	let startupError: string | undefined;
 	let checkingStartup = false;
 	const factory = async (api: ExtensionAPI) => {
 		const toolCallHandlers: ToolCallHandler[] = [];
@@ -345,6 +404,27 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 						// MCP's prompt-time before_agent_start wait, which otherwise holds a failed
 						// initialization until the unrelated 10-second prompt registration deadline.
 						if (event === "before_agent_start") return () => {};
+						if (event === "session_start") {
+							const wrapped = (sessionEvent: unknown, context: ExtensionContext) => {
+								const ui = new Proxy(context.ui, {
+									get(uiTarget, uiProp, uiReceiver) {
+										if (uiProp !== "notify") return Reflect.get(uiTarget, uiProp, uiReceiver);
+										return (message: unknown, ...args: unknown[]) => {
+											if (typeof message === "string" && (message.startsWith("MCP servers need attention:") || message.startsWith("MCP failed to load:"))) startupError = message;
+											const notify = Reflect.get(uiTarget, uiProp, uiReceiver);
+											return typeof notify === "function" ? Reflect.apply(notify, uiTarget, [message, ...args]) : undefined;
+										};
+									},
+								});
+								const wrappedContext = new Proxy(context, {
+									get(contextTarget, prop, receiver) {
+										return prop === "ui" ? ui : Reflect.get(contextTarget, prop, receiver);
+									},
+								});
+								return handler(sessionEvent as ToolCallEvent, wrappedContext);
+							};
+							return target.on("session_start", wrapped as never);
+						}
 						return target.on(event as "tool_call", handler);
 					};
 				}
@@ -366,6 +446,8 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 						const result = await handler(event, context);
 						if (result?.block) throw new Error(result.reason ?? "MCP startup readiness was blocked.");
 					}
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					if (startupError) throw new Error(`Selected built-in MCP tools did not register after MCP initialization failure: ${startupError}`);
 				} finally { checkingStartup = false; }
 			};
 		});
@@ -379,6 +461,7 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 		let timer: NodeJS.Timeout | undefined;
 		const watchLoadError = async (): Promise<void> => {
 			while (polling && !signal.aborted) {
+				if (startupError) throw new Error(`Selected built-in MCP tools did not register after MCP initialization failure: ${startupError}`);
 				const error = loadError();
 				if (error) throw new Error(`Pi's built-in MCP failed to initialize: ${error}`);
 				await new Promise<void>((resolve) => {
