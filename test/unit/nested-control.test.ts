@@ -298,7 +298,8 @@ describe("nested control routing", () => {
 			// This run has no sessionId, so the transcript view is an ownership error: labeled, but with no budget or capacity lines.
 			const transcript = await executor.execute("transcript-dir", { action: "status", dir: asyncDir, view: "transcript" }, new AbortController().signal, undefined, ctx(root));
 			assert.equal(transcript.isError, true);
-			assert.match(text(transcript), new RegExp(`^Transcript target: dir ${asyncDir}\\nSpawn budget:.*\\nActive async capacity:.*\\nTranscript view is only available for async runs owned by the current session\\.`));
+			assert.ok(text(transcript).startsWith(`Transcript target: dir ${asyncDir}\nSpawn budget:`), text(transcript));
+			assert.match(text(transcript), /\nActive async capacity:.*\nTranscript view is only available for async runs owned by the current session\.$/);
 			assert.doesNotMatch(text(transcript), /Live foreground transcript/);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
