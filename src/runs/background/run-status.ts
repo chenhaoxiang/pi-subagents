@@ -137,7 +137,7 @@ function hasExistingSessionFile(value: unknown): value is string {
 }
 
 function recoveryForStatus(status: AsyncStatus, processTerminal: AsyncStatus["processTerminal"], currentSessionId?: string): ReturnType<typeof projectAsyncRecovery> {
-	const ownedBySession = !currentSessionId || !status.sessionId || ownsRun(status.sessionId, currentSessionId);
+	const ownedBySession = !currentSessionId || !status.sessionId || ownsRun(currentSessionId, status.sessionId);
 	if (ownedBySession && (status.state === "running" || status.state === "queued") && status.recovery?.state === "unknown") return status.recovery;
 	return projectAsyncRecovery({
 		runId: status.runId,
