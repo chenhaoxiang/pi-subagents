@@ -32,8 +32,16 @@ export interface ChildSessionEvent {
 	[key: string]: unknown;
 }
 
-/** Mirror pi's JSON event projection: `message_update` drops the partial message. */
+/**
+ * Mirror pi's JSON event projection: `message_update` drops the partial message.
+ * `tool_execution_update` drops `partialResult` too: it streams raw tool output before
+ * any `tool_result` hook can redact it, while the finished result arrives redacted.
+ */
 export function projectChildSessionEventForJson(event: ChildSessionEvent): unknown {
+	if (event.type === "tool_execution_update") {
+		const { partialResult: _partialResult, ...update } = event;
+		return update;
+	}
 	if (event.type !== "message_update") return event;
 	const assistantMessageEvent = event.assistantMessageEvent as Record<string, unknown> | undefined;
 	if (!assistantMessageEvent || typeof assistantMessageEvent !== "object") return event;
@@ -60,6 +68,8 @@ export type ChildSessionStorage =
 
 export interface ChildSessionLaunch {
 	cwd: string;
+	/** The child's session name; a pane-placed child's terminal tab shows it. */
+	tabTitle?: string;
 	/** Resolved pane-native placement. Local launches omit this field. */
 	machine?: PlacementMachineReference;
 	/** The launching session's project trust; undefined keeps Pi's default for hosts without trust. */
@@ -69,6 +79,11 @@ export interface ChildSessionLaunch {
 	/** Logical names resolved only by the remote ambient package, plus the parent's acceptance instructions, which no remote file holds. */
 	remoteResources?: { agent: string; skills?: string[]; toolCeiling?: string[]; reads?: string[] | false; acceptancePrompt?: string };
 	storage: ChildSessionStorage;
+	/**
+	 * A file `storage` is this child's own saved session, restored by a resume or an abort-recovery retry.
+	 * Only then may a placed pane reopen an existing file; a fork's branched file is refused (serializeHerdrPiLaunch).
+	 */
+	restoresOwnSession?: boolean;
 	/** The launching session's file, recorded as the new child session's `parentSession` header like Pi's forks. */
 	parentSessionFile?: string;
 	/** Model reference as the agent config names it (`provider/id`, optionally `:thinking`). */
@@ -410,10 +425,9 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 								const ui = new Proxy(context.ui, {
 									get(uiTarget, uiProp, uiReceiver) {
 										if (uiProp !== "notify") return Reflect.get(uiTarget, uiProp, uiReceiver);
-										return (message: unknown, ...args: unknown[]) => {
+										return (message: string, type?: "info" | "warning" | "error") => {
 											if (typeof message === "string" && (message.startsWith("MCP servers need attention:") || message.startsWith("MCP failed to load:"))) startupError = message;
-											const notify = Reflect.get(uiTarget, uiProp, uiReceiver);
-											return typeof notify === "function" ? Reflect.apply(notify, uiTarget, [message, ...args]) : undefined;
+											return typeof uiTarget.notify === "function" ? uiTarget.notify(message, type) : undefined;
 										};
 									},
 								});
@@ -683,7 +697,7 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 				noContextFiles: launch.noContextFiles,
 				additionalExtensionPaths: builtinMcp ? [...launch.extensionPaths, "builtin:mcp"] : launch.extensionPaths,
 				extensionFactories: [...launch.hooks, ...(commands ? [{ name: "pi-subagents:commands", factory: (api: ExtensionAPI) => {
-					api.registerTool(commands.wrap(pi.createBashTool(launch.cwd, { commandPrefix: settingsManager.getShellCommandPrefix(), shellPath: settingsManager.getShellPath() }) as unknown as ToolDefinition));
+					api.registerTool(commands.wrap(pi.createBashTool(launch.cwd, { commandPrefix: settingsManager.getShellCommandPrefix(), shellPath: settingsManager.getShellPath() }) as ToolDefinition));
 					api.registerTool(commands.tool());
 				} }] : []), ...codemode, ...(builtinMcp ? [builtinMcp] : [])],
 				extensionsOverride: (result) => orderChildPromptHooks(prioritizeChildCommandRuntime(result)),
@@ -764,17 +778,12 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 					settingsManager,
 					sessionStartEvent: { type: "session_start", reason: "startup" },
 				});
-				try {
-					assertChildThinkingApplied({ requested: resolvedModel?.thinkingLevel, session });
-				} catch (error) {
-					disposeChildSession(session);
-					throw error;
-				}
 				pinChildCacheRetention(session.agent);
 				// Pi reports handler failures through onError instead of throwing, so required startup failures must be collected here.
 				const requiredStartupErrors: string[] = [];
 				let binding = true;
 				try {
+					assertChildThinkingApplied({ requested: resolvedModel?.thinkingLevel, session });
 					if (launch.runtime.fast) installChildFastMode(session, modelRuntime);
 					await session.bindExtensions({
 						mode: "print",
@@ -846,7 +855,7 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 							session.agent.followUp = rejectQueuedGuidance;
 						}
 					}
-					listener(event as unknown as ChildSessionEvent);
+					listener(event as ChildSessionEvent);
 				}),
 				prompt: (text) => session.prompt(text),
 				...(commands ? { finishCommands: () => commands.finish() } : {}),

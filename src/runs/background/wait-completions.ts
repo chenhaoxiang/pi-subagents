@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import type { ArtifactPaths, ModelAttempt, SkippedModel, SubagentState, Usage, WaitCompletion, WaitCompletionChild } from "../../shared/types.ts";
 import type { AsyncRunSummary } from "./async-status.ts";
-import { readCompletionReplay, writeCompletionReplay } from "./completion-replay.ts";
+import { readCompletionReplay, writeCompletionArchive, writeCompletionReplay } from "./completion-replay.ts";
 import { fallbackResultPayloadPathForSessionRun, resultFilePath, resultPayloadMatchesSessionRun, resultPayloadPathForSessionRun } from "./result-files.ts";
 import { parseWorkflowChildSummary } from "../../workflows/workflow-child-summary.ts";
 import { projectTimeoutRecovery } from "../shared/mutation-evidence.ts";
@@ -113,6 +113,22 @@ function readWaitResultPayload(candidatePath: string, run: AsyncRunSummary): Rec
 	return payload as Record<string, unknown>;
 }
 
+/**
+ * The watcher deletes the hand-off result file once it has archived it, so a wait that
+ * reads the file first publishes the lasting archive instead, written from the payload it
+ * just read as the watcher does: a run can publish a later payload (a paused run that is
+ * then stopped), so an archive already at that path may describe an earlier one. Undefined
+ * only when the archive cannot be written; the watcher then keeps the hand-off file until it can.
+ */
+function archiveWaitResultPayload(resultsDir: string, runId: string, payload: Record<string, unknown>): string | undefined {
+	try {
+		return writeCompletionArchive(resultsDir, runId, payload, Date.now());
+	} catch (error) {
+		console.error(`Failed to archive wait result for '${runId}':`, error);
+		return undefined;
+	}
+}
+
 export function projectStructuredOutput(value: unknown): unknown {
 	if (value === undefined) return undefined;
 	const serialized = JSON.stringify(value);
@@ -191,13 +207,6 @@ export function toWaitCompletion(data: Record<string, unknown>, runId: string): 
 	};
 }
 
-/**
- * Record a consumed terminal payload for later surfacing by bg_wait, pruning
- * stale entries with the same TTL that dedupes completion notifications. The result
- * file is deleted after durable replay succeeds, so this record is the in-process
- * source once the watcher has consumed it. Payload ownership must be explicit and
- * agree with persistence ownership. Returns whether that replay is durable.
- */
 export function recordWaitCompletion(
 	state: SubagentState,
 	runId: string,
@@ -235,8 +244,9 @@ export function recordWaitCompletion(
 /**
  * Terminal payloads for the runs a wait covered: the watcher's in-memory record
  * first, then the not-yet-consumed result file. Result files are written atomically,
- * so a direct read never observes a torn write; the read is deliberately read-only —
- * the watcher owns notification and cleanup.
+ * so a direct read never observes a torn write. The result file is never modified or
+ * removed here — the watcher owns notification and cleanup — so the published address
+ * is the archive, which outlives it.
  */
 export function collectWaitCompletions(terminal: AsyncRunSummary[], state: SubagentState, resultsDir: string, onReference?: (text: string) => void): WaitCompletion[] | undefined {
 	if (terminal.length === 0) return undefined;
@@ -257,12 +267,14 @@ export function collectWaitCompletions(terminal: AsyncRunSummary[], state: Subag
 			}
 			try {
 				const candidatePath = waitResultPayloadCandidate(resultsDir, run);
-				if (!readWaitResultPayload(candidatePath, run)) {
+				const payload = readWaitResultPayload(candidatePath, run);
+				if (!payload) {
 					const replay = readCompletionReplay(resultsDir, run.id, { sessionId: run.sessionId });
 					add(replay?.completion ?? recorded.completion);
 					continue;
 				}
-				add(recorded.completion, candidatePath);
+				const archivePath = archiveWaitResultPayload(resultsDir, run.id, payload);
+				add(archivePath ? { ...recorded.completion, archivePath } : recorded.completion, candidatePath);
 				continue;
 			} catch (error) {
 				if (errorCode(error) !== "ENOENT") throw error;
@@ -287,7 +299,9 @@ export function collectWaitCompletions(terminal: AsyncRunSummary[], state: Subag
 				if (replay) add(replay.completion);
 				continue;
 			}
-			add(toWaitCompletion(payload, run.id), candidatePath);
+			const completion = toWaitCompletion(payload, run.id);
+			const archivePath = archiveWaitResultPayload(resultsDir, run.id, payload);
+			add(archivePath ? { ...completion, archivePath } : completion, candidatePath);
 		} catch (error) {
 			if (errorCode(error) !== "ENOENT") {
 				throw new Error(`Failed to read subagent result '${candidatePath}': ${errorMessage(error)}`, {

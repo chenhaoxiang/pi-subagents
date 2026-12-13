@@ -71,7 +71,6 @@ export interface FakeChildSessionRecord {
 export interface FakeChildSessions {
 	readonly sessions: FakeChildSessionRecord[];
 	readonly factory: ChildSessionFactory;
-	readonly disposeCalls: number;
 	reset(): void;
 }
 
@@ -216,7 +215,6 @@ function reportedModel(model: string | undefined): string | undefined {
 
 export function createFakeChildSessions(queueDir: () => string): FakeChildSessions {
 	const sessions: FakeChildSessionRecord[] = [];
-	let disposeCalls = 0;
 	const factory: ChildSessionFactory = {
 		async create(launch) {
 			const record: FakeChildSessionRecord = { launch, task: undefined, steers: [], aborted: false, disposed: false, settled: false, scriptedFinalEmitted: false };
@@ -469,7 +467,8 @@ export function createFakeChildSessions(queueDir: () => string): FakeChildSessio
 					const dir = queueDir();
 					fs.mkdirSync(dir, { recursive: true });
 					const callPath = path.join(dir, `call-${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2)}.json`);
-					fs.writeFileSync(callPath, JSON.stringify({
+					// Tests poll for call-*.json and parse it at once, so it must appear complete.
+					fs.writeFileSync(`${callPath}.tmp`, JSON.stringify({
 						args,
 						effectiveArgs: args,
 						cwd: launch.cwd,
@@ -482,6 +481,8 @@ export function createFakeChildSessions(queueDir: () => string): FakeChildSessio
 						launch: {
 							cwd: launch.cwd,
 							storage: launch.storage,
+							machine: launch.machine,
+							restoresOwnSession: launch.restoresOwnSession,
 							model: launch.model,
 							tools: launch.tools,
 							builtinMcpTools: launch.builtinMcpTools,
@@ -496,6 +497,7 @@ export function createFakeChildSessions(queueDir: () => string): FakeChildSessio
 						},
 						runtime: { ...launch.runtime, structuredOutput: launch.runtime.structuredOutput ? { schema: launch.runtime.structuredOutput.schema, acceptanceReport: launch.runtime.structuredOutput.acceptanceReport } : undefined },
 					}), "utf-8");
+					fs.renameSync(`${callPath}.tmp`, callPath);
 					if (response.createError) throw new Error(response.createError);
 					try {
 						await runScript(response, text);
@@ -529,11 +531,9 @@ export function createFakeChildSessions(queueDir: () => string): FakeChildSessio
 			return session;
 		},
 		async dispose() {
-			disposeCalls += 1;
 			await disposeMatching(() => true);
 		},
 		async disposeForParent(parentSessionFile) {
-			disposeCalls += 1;
 			await disposeMatching((launch) => launch.parentSessionFile === parentSessionFile);
 		},
 	};
@@ -549,7 +549,6 @@ export function createFakeChildSessions(queueDir: () => string): FakeChildSessio
 	return {
 		sessions,
 		factory,
-		get disposeCalls() { return disposeCalls; },
 		reset() { sessions.length = 0; },
 	};
 }

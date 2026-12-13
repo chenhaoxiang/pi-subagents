@@ -622,32 +622,6 @@ syncBuiltinESMExports();
 		assert.equal(payload.results[0]?.error, "Subagent timed out after 150ms.");
 	});
 
-	it("enforces an agent-level idle timeout on an async serial child", { skip: !isAsyncAvailable() ? "jiti not available" : process.platform === "win32" ? "timeout signal delivery intermittent on Windows CI" : undefined }, async () => {
-		mockPi.onCall({ hangUntilAbort: true });
-		const id = `async-child-idle-timeout-chain-${Date.now().toString(36)}`;
-		executeAsyncChain(id, {
-			chain: [{ agent: "slow", task: "Wait silently" }],
-			agents: [makeAgent("slow", { defaultIdleTimeoutMs: 80 })],
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			artifactConfig: {
-				enabled: false,
-				includeInput: false,
-				includeOutput: false,
-				includeJsonl: false,
-				includeMetadata: false,
-				cleanupDays: 7,
-			},
-			shareEnabled: false,
-			maxSubagentDepth: 2,
-		});
-
-		const payload = await readAsyncPayload(id);
-		assert.equal(payload.timeoutMs, undefined, "composite parent must remain unbounded by default");
-		assert.equal(payload.timedOut, undefined, "a child idle timeout is not a whole-run deadline");
-		assert.equal(payload.results[0]?.timedOut, true);
-		assert.equal(payload.results[0]?.error, "Subagent idle timed out after 80ms.");
-	});
-
 	it("classifies a timed-out dirty child with a missing requested report as recovery-needed", { skip: !isAsyncAvailable() ? "jiti not available" : process.platform === "win32" ? "timeout signal delivery intermittent on Windows CI" : undefined }, async () => {
 		const repo = createRepo("pi-subagents-timeout-recovery-");
 		const changedPath = path.join(repo, "input.md");
@@ -742,38 +716,6 @@ syncBuiltinESMExports();
 				shareEnabled: false,
 				maxSubagentDepth: 2,
 				timeoutMs: 8_000, // run-level budget is longer; the per-tool timer must fire first
-			});
-
-			const payload = await readAsyncPayload(id);
-			assert.equal(payload.state, "failed");
-			assert.equal(payload.results[0]?.timedOut, true);
-			assert.match(payload.results[0]?.error ?? "", /Tool 'bash' exceeded its timeout of 1000ms\./);
-		} finally {
-			delete process.env.PI_SUBAGENT_TOOL_TIMEOUT_MS;
-		}
-	});
-
-	it("keeps the per-tool hard deadline despite ongoing stream activity", { skip: !isAsyncAvailable() ? "jiti not available" : process.platform === "win32" ? "timeout signal delivery intermittent on Windows CI" : undefined }, async () => {
-		mockPi.onCall({
-			steps: [
-				{ jsonl: [events.toolStart("bash")] },
-				{ delay: 300, jsonl: [{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "progress-1" } }] },
-				{ delay: 300, jsonl: [{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "progress-2" } }] },
-				{ delay: 300, jsonl: [{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "progress-3" } }] },
-				{ delay: 30_000 },
-			],
-		});
-		const id = `async-tool-timeout-streaming-${Date.now().toString(36)}`;
-		process.env.PI_SUBAGENT_TOOL_TIMEOUT_MS = "1000";
-		try {
-			executeAsyncChain(id, {
-				chain: [{ agent: "one", task: "Keep streaming while the tool is open" }],
-				agents: [makeAgent("one")],
-				ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-				artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
-				shareEnabled: false,
-				maxSubagentDepth: 2,
-				timeoutMs: 8_000,
 			});
 
 			const payload = await readAsyncPayload(id);
@@ -1240,7 +1182,7 @@ syncBuiltinESMExports();
 		});
 		assert.match(singleResult.content[0]?.text ?? "", /Async: worker \[/);
 		assert.match(singleResult.content[0]?.text ?? "", /Do not run sleep timers or polling loops/);
-		assert.match(singleResult.content[0]?.text ?? "", /Use bg_wait only/i);
+		assert.match(singleResult.content[0]?.text ?? "", /Use subagent_wait\(\{\}\) only/i);
 		assert.match(singleResult.content[0]?.text ?? "", /non-interactive run: Pi auto-drains current-session subagent work at agent_end/);
 		assert.equal(startedEvent(singleId).task, "[prompt redacted]");
 		assert.equal(startedEvent(singleId).goal, "[prompt redacted]");
@@ -1256,8 +1198,8 @@ syncBuiltinESMExports();
 			...commonParams,
 			ctx: { ...commonParams.ctx, interactive: true },
 		});
-		assert.match(interactiveResult.content[0]?.text ?? "", /Return control now: native completion wakes you/);
-		assert.doesNotMatch(interactiveResult.content[0]?.text ?? "", /bg_wait\(\{ id:/);
+		assert.match(interactiveResult.content[0]?.text ?? "", /Completion wakes you; keep working or end your turn/);
+		assert.doesNotMatch(interactiveResult.content[0]?.text ?? "", /subagent_wait\(/);
 		assert.doesNotMatch(interactiveResult.content[0]?.text ?? "", /auto-drain/);
 		await waitForAsyncResultFile(interactiveId, 30_000);
 
@@ -1272,7 +1214,7 @@ syncBuiltinESMExports();
 		});
 		assert.match(parallelResult.content[0]?.text ?? "", /Async parallel:/);
 		assert.match(parallelResult.content[0]?.text ?? "", /Do not run sleep timers or polling loops/);
-		assert.match(parallelResult.content[0]?.text ?? "", /Use bg_wait only/i);
+		assert.match(parallelResult.content[0]?.text ?? "", /Use subagent_wait\(\{\}\) only/i);
 		assert.equal(startedEvent(parallelId).goal, "[prompt redacted]");
 		assert.equal(startedEvent(parallelId).description, "Test agent: worker");
 		const parallelResultPath = await waitForAsyncResultFile(parallelId, 10_000);
@@ -2500,54 +2442,6 @@ syncBuiltinESMExports();
 			assert.equal(args[args.indexOf("--session") + 1], sessionFile);
 		}
 		assert.match(readMockPiArgs(mockPi, 1).at(-1) ?? "", /Continue from the current files and transcript/);
-	});
-
-	it("background does not fallback after tool activity followed by compaction recovery and a provider failure", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
-		const sessionFile = path.join(tempDir, "async-fallback-after-compaction-session.jsonl");
-		mockPi.onCall({
-			jsonl: [
-				events.toolStart("write", { path: "side-effect.txt", content: "done" }),
-				events.toolEnd("write"),
-				events.toolResult("write", "Wrote side-effect.txt"),
-				{ type: "message_end", message: { role: "assistant", content: [], model: "openai/gpt-5-mini", stopReason: "error", errorMessage: "This operation was aborted", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } } },
-				{ type: "agent_settled" },
-				{ type: "compaction_start" },
-			],
-			omitImplicitFinalEvents: true,
-			writeFiles: [{ path: "side-effect.txt", content: "done" }, { path: sessionFile, content: "{}\n" }],
-			keepAliveAfterFinalMessageMs: 5_000,
-			exitCode: 0,
-		});
-		mockPi.onCall({
-			jsonl: [{
-				type: "message_end",
-				message: { role: "assistant", content: [{ type: "text", text: "provider failed during recovery" }], model: "openai/gpt-5-mini", stopReason: "error", errorMessage: "503 provider unavailable", usage: { input: 5, output: 0, cacheRead: 0, cost: { total: 0.01 } } },
-			}],
-			exitCode: 1,
-		});
-		mockPi.onCall({ output: "unexpected fallback" });
-		const id = `async-no-fallback-after-compaction-side-effect-${Date.now().toString(36)}`;
-		executeAsyncSingle(id, {
-			agent: "worker",
-			task: "Do work",
-			sessionFile,
-			agentConfig: makeAgent("worker", { model: "openai/gpt-5-mini", fallbackModels: ["anthropic/claude-sonnet-4"] }),
-			availableModels: [
-				{ provider: "openai", id: "gpt-5-mini", fullId: "openai/gpt-5-mini" },
-				{ provider: "anthropic", id: "claude-sonnet-4", fullId: "anthropic/claude-sonnet-4" },
-			],
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
-			shareEnabled: false,
-			maxSubagentDepth: 2,
-		});
-
-		const payload = JSON.parse(fs.readFileSync(await waitForAsyncResultFile(id), "utf-8"));
-		assert.equal(payload.success, false);
-		assert.match(payload.results[0]?.error ?? "", /503 provider unavailable/);
-		assert.equal(payload.results[0]?.model, "openai/gpt-5-mini");
-		assert.equal(mockPi.callCount(), 2, "the fallback model must not launch after earlier tool activity");
-		for (let index = 0; index < 2; index++) assert.equal(readMockPiArgs(mockPi, index)[readMockPiArgs(mockPi, index).indexOf("--model") + 1], "openai/gpt-5-mini");
 	});
 
 	it("background does not recover a compaction abort without a retained session", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {

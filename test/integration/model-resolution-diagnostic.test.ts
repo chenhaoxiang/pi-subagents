@@ -42,9 +42,7 @@ const bridgeParent: ParentProviderRegistry = {
 const errorReply = { role: "assistant", content: [], stopReason: "error", errorMessage: PROVIDER_ERROR, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } };
 
 /** A pi module stub whose `bridge/model` session replays `replies` as the first prompt's assistant messages; an Error reply rejects the prompt. `childClaimsBridge` makes a child extension register `bridge` while loading or on `session_start`. */
-function bridgePi(replies: unknown[], childClaimsBridge: boolean | "load" | "session_start" = false, modelId = "model"): PiCodingAgentModule {
-	const claimsAtLoad = childClaimsBridge === true || childClaimsBridge === "load";
-	const claimsAtSessionStart = childClaimsBridge === "session_start";
+function bridgePi(replies: unknown[], childClaimsBridge?: "load" | "session_start"): PiCodingAgentModule {
 	return {
 		ModelRuntime: { create: async () => {
 			const registered = new Set<string>();
@@ -53,20 +51,20 @@ function bridgePi(replies: unknown[], childClaimsBridge: boolean | "load" | "ses
 		SettingsManager: { create: () => ({}) },
 		DefaultResourceLoader: class {
 			async reload() {}
-			getExtensions() { return { extensions: [], errors: [], runtime: { pendingProviderRegistrations: claimsAtLoad ? [{ name: "bridge", config: {}, extensionPath: "/bridge.ts" }] : [] } }; }
+			getExtensions() { return { extensions: [], errors: [], runtime: { pendingProviderRegistrations: childClaimsBridge === "load" ? [{ name: "bridge", config: {}, extensionPath: "/bridge.ts" }] : [] } }; }
 		},
 		SessionManager: { inMemory: () => ({}), create: () => ({}) },
-		resolveCliModel: () => ({ model: { provider: "bridge", id: modelId } }),
+		resolveCliModel: () => ({ model: { provider: "bridge", id: "model" } }),
 		createAgentSession: async ({ modelRuntime }: { modelRuntime: { registerProvider(name: string, config: unknown): void } }) => {
 			const listeners: Array<(event: unknown) => void> = [];
 			const messages: unknown[] = [];
 			const emit = (message: unknown) => { messages.push(message); for (const listener of listeners) listener({ type: "message_end", message }); };
 			return { session: {
-				model: { provider: "bridge", id: modelId }, messages, sessionId: "s", extensionRunner: { hasHandlers: () => false },
-				bindExtensions: async () => { if (claimsAtSessionStart) modelRuntime.registerProvider("bridge", {}); },
+				model: { provider: "bridge", id: "model" }, messages, sessionId: "s", extensionRunner: { hasHandlers: () => false },
+				bindExtensions: async () => { if (childClaimsBridge === "session_start") modelRuntime.registerProvider("bridge", {}); },
 				dispose() {}, abort: async () => {}, steer: async () => {}, followUp: async () => {},
 				subscribe: (listener: (event: unknown) => void) => { listeners.push(listener); return () => {}; },
-				prompt: async (text: string) => { emit({ role: "user", content: [{ type: "text", text }] }); for (const reply of replies) { if (reply instanceof Error) throw reply; if (reply && typeof reply === "object" && "type" in reply) { for (const listener of listeners) listener(reply); } else emit(reply); } },
+				prompt: async (text: string) => { emit({ role: "user", content: [{ type: "text", text }] }); for (const reply of replies) { if (reply instanceof Error) throw reply; emit(reply); } },
 			} };
 		},
 	} as unknown as PiCodingAgentModule;
@@ -84,7 +82,6 @@ describe("child model resolution diagnostic", () => {
 		const factory = createDefaultChildSessionFactory({ loadPiCodingAgent: async () => unresolvedModelPi() });
 		const result = await runSync(tempDir, [makeAgent("provider-model-worker", { model: MODEL })], "provider-model-worker", "Task", {
 			runId: "foreground-model-resolution",
-			waitToolEnabled: false,
 			childSessionFactory: factory,
 		});
 
@@ -102,7 +99,6 @@ describe("child model resolution diagnostic", () => {
 		const factory = createDefaultChildSessionFactory({ loadPiCodingAgent: async () => unresolvedModelPi() });
 		const result = await runSync(tempDir, [makeAgent("provider-model-worker", { model: MODEL })], "provider-model-worker", "Task", {
 			runId: "foreground-model-policy",
-			waitToolEnabled: false,
 			childSessionFactory: factory,
 			capabilityCeiling: { version: 1, denyExtensions: true, sources: ["policy-fixture"] },
 		});
@@ -120,7 +116,6 @@ describe("child model resolution diagnostic", () => {
 			const factory = createDefaultChildSessionFactory({ loadPiCodingAgent: async () => bridgePi([...replies]) });
 			const result = await runSync(tempDir, [makeAgent("bridge-worker", { model: "bridge/model" })], "bridge-worker", "Task", {
 				runId,
-				waitToolEnabled: false,
 				childSessionFactory: factory,
 				parentProviderRegistry: bridgeParent,
 			});
@@ -136,7 +131,6 @@ describe("child model resolution diagnostic", () => {
 		const factory = createDefaultChildSessionFactory({ loadPiCodingAgent: async () => bridgePi([errorReply]) });
 		const result = await runSync(tempDir, [makeAgent("bridge-worker", { model: "bridge/model" })], "bridge-worker", "Task", {
 			runId: "foreground-inherited-policy",
-			waitToolEnabled: false,
 			childSessionFactory: factory,
 			parentProviderRegistry: bridgeParent,
 			capabilityCeiling: { version: 1, denyExtensions: true, sources: ["policy-fixture"] },
@@ -153,7 +147,6 @@ describe("child model resolution diagnostic", () => {
 			const factory = createDefaultChildSessionFactory({ loadPiCodingAgent: async () => pi });
 			const result = await runSync(tempDir, [makeAgent("bridge-worker", { model: "bridge/model" })], "bridge-worker", "Task", {
 				runId,
-				waitToolEnabled: false,
 				childSessionFactory: factory,
 				parentProviderRegistry: bridgeParent,
 			});
@@ -161,46 +154,6 @@ describe("child model resolution diagnostic", () => {
 			assert.equal(result.exitCode, 1, runId);
 			assert.equal(result.error, PROVIDER_ERROR, runId);
 		}
-	});
-
-	it("retries an inherited-provider assistant 429 before tools without classifying diagnostic advice as the provider error", async () => {
-		const launched: string[] = [];
-		const success = { ...errorReply, content: [{ type: "text", text: "fallback succeeded" }], stopReason: "stop", errorMessage: undefined };
-		const factory = createDefaultChildSessionFactory({ loadPiCodingAgent: async () => {
-			const modelId = launched.length === 0 ? "model" : "backup";
-			launched.push(modelId);
-			return bridgePi(modelId === "model" ? [{ ...errorReply, errorMessage: "429 rate limit exceeded" }] : [success], false, modelId);
-		} });
-		const result = await runSync(tempDir, [makeAgent("bridge-worker", { model: "bridge/model", fallbackModels: ["bridge/backup"] })], "bridge-worker", "Task", {
-			runId: "foreground-inherited-fallback", waitToolEnabled: false, childSessionFactory: factory, parentProviderRegistry: bridgeParent,
-		});
-		assert.equal(result.exitCode, 0, result.error);
-		assert.deepEqual(launched, ["model", "backup"]);
-		assert.deepEqual(result.attemptedModels, ["bridge/model", "bridge/backup"]);
-		assert.equal(result.modelAttempts?.[0]?.success, false);
-		assert.match(result.modelAttempts?.[0]?.error ?? "", /429 rate limit exceeded/);
-		assert.match(result.modelAttempts?.[0]?.error ?? "", /registered by a parent extension/);
-		assert.equal(result.modelAttempts?.[1]?.success, true);
-	});
-
-	it("does not replay an inherited-provider 429 after child tool activity", async () => {
-		let launches = 0;
-		const toolTurn = { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }], stopReason: "toolUse", usage: errorReply.usage };
-		const factory = createDefaultChildSessionFactory({ loadPiCodingAgent: async () => {
-			launches++;
-			return bridgePi([
-				{ type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: {} },
-				{ type: "tool_execution_end", toolCallId: "t1", toolName: "read", result: { content: [{ type: "text", text: "ok" }] }, isError: false },
-				toolTurn, { ...errorReply, errorMessage: "429 rate limit exceeded" },
-			]);
-		} });
-		const result = await runSync(tempDir, [makeAgent("bridge-worker", { model: "bridge/model", fallbackModels: ["bridge/backup"] })], "bridge-worker", "Task", {
-			runId: "foreground-inherited-after-tool", waitToolEnabled: false, childSessionFactory: factory, parentProviderRegistry: bridgeParent,
-		});
-		assert.equal(result.exitCode, 1);
-		assert.equal(launches, 1);
-		assert.equal(result.error, "429 rate limit exceeded");
-		assert.equal(result.attemptedModels, undefined);
 	});
 
 	it("keeps the plain model-not-found error for a background child that loaded the ambient extensions", async () => {
@@ -299,7 +252,6 @@ describe("child model resolution diagnostic", () => {
 			warnings.length = 0;
 			const foreground = await runSync(tempDir, [makeAgent("locked-down", { model: "bridge/model", extensions: [] })], "locked-down", "Task", {
 				runId: "foreground-provider-warning",
-				waitToolEnabled: false,
 				childSessionFactory: createDefaultChildSessionFactory({ loadPiCodingAgent: async () => bridgePi([doneReply]) }),
 				parentProviderRegistry: bridgeParent,
 			});

@@ -113,7 +113,6 @@ function fanoutChildRuntime(route: ReturnType<typeof createNestedRoute>, parentR
 	return {
 		fanoutChild: true,
 		depth: 1,
-		waitTool: { enabled: true },
 		fast: false,
 		nestedRoute: route,
 		nestedParent: { parentRunId, parentChildIndex: 0, depth: 1, path: [{ runId: parentRunId, stepIndex: 0 }] },
@@ -248,7 +247,7 @@ describe("nested control routing", () => {
 			assert.match(text(result), /^Status target: run root-control\nSpawn budget:/);
 			assert.match(text(result), /Run: root-control/);
 			assert.match(text(result), /↳ worker \[nested-foreground\] running/);
-			assert.match(text(result), /Status: subagent\(\{ action: "status", id: "nested-foreground" \}\)/);
+			assert.match(text(result), /Status: subagent_status\(\{id:"nested-foreground"\}\)/);
 
 			const transcript = await createExecutor(state).execute("transcript", { action: "status", id: "root-control", index: 0, view: "transcript" }, new AbortController().signal, undefined, ctx(root));
 			assert.equal(transcript.isError, undefined);
@@ -257,7 +256,8 @@ describe("nested control routing", () => {
 
 			const missed = await createExecutor(state).execute("status-missed", { action: "status", id: "no-such-run" }, new AbortController().signal, undefined, ctx(root));
 			assert.equal(missed.isError, true);
-			assert.match(text(missed), /^Status target: run no-such-run\nSpawn budget:.*\nActive async capacity:.*\nAsync run not found for 'no-such-run'\. No run matches that id or prefix\./);
+			assert.match(text(missed), /^Status target: run no-such-run\nAsync run not found for 'no-such-run'\. No run matches that id or prefix\./);
+			assert.doesNotMatch(text(missed), /Spawn budget|Active async capacity/);
 			for (const hasUI of [false, true]) {
 				const implicit = await createExecutor(state).execute("implicit-transcript", { action: "status", view: "transcript" }, new AbortController().signal, undefined, { ...ctx(root), hasUI });
 				assert.equal(implicit.isError, undefined);
@@ -298,9 +298,8 @@ describe("nested control routing", () => {
 			// This run has no sessionId, so the transcript view is an ownership error: labeled, but with no budget or capacity lines.
 			const transcript = await executor.execute("transcript-dir", { action: "status", dir: asyncDir, view: "transcript" }, new AbortController().signal, undefined, ctx(root));
 			assert.equal(transcript.isError, true);
-			assert.ok(text(transcript).startsWith(`Transcript target: dir ${asyncDir}\nSpawn budget:`), text(transcript));
-			assert.match(text(transcript), /\nActive async capacity:.*\nTranscript view is only available for async runs owned by the current session\.$/);
-			assert.doesNotMatch(text(transcript), /Live foreground transcript/);
+			assert.ok(text(transcript).startsWith(`Transcript target: dir ${asyncDir}\nTranscript view is only available for async runs owned by the current session.`), text(transcript));
+			assert.doesNotMatch(text(transcript), /Spawn budget|Active async capacity|Live foreground transcript/);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 			fs.rmSync(asyncDir, { recursive: true, force: true });
@@ -331,7 +330,7 @@ describe("nested control routing", () => {
 
 			const missed = await lookup("shared-absent");
 			assert.equal(missed.isError, true);
-			assert.equal(text(missed), "Status target: run shared-absent\nSpawn budget: unlimited\nActive async capacity: 0/unlimited used\nAsync run not found for 'shared-absent'. No run matches that id or prefix. Use the run id from the launch reply.");
+			assert.equal(text(missed), "Status target: run shared-absent\nAsync run not found for 'shared-absent'. No run matches that id or prefix. Use the run id from the launch reply.");
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
@@ -462,6 +461,34 @@ describe("nested control routing", () => {
 			assert.match(text(result), /missing its required recovery identity/);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a nested child's managed worktree on resume, so baseRef is refused", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-nested-managed-worktree-"));
+		const runId = "nested-in-worktree";
+		const asyncDir = path.join(nestedRunScope("root-control").asyncDirRoot, runId);
+		try {
+			const parentSessionFile = path.join(root, "parent.jsonl");
+			const sessionFile = path.join(root, "parent", runId, "run-0", "session.jsonl");
+			writeFileCreatingDir(sessionFile, "");
+			fs.writeFileSync(parentSessionFile, "");
+			fs.mkdirSync(path.join(root, "worktree"));
+			writeFileCreatingDir(recoveryDescriptorPath(nestedRunScope("root-control").asyncDirRoot, runId), JSON.stringify({
+				version: 1, runFanoutBudget: createRunFanoutBudget(runId, 64), sourceRunId: runId, agent: "worker", sessionFile, cwd: root,
+				systemPromptMode: "replace", inheritGlobalContext: false, inheritProjectContext: false, inheritSkills: false, outputMode: "inline", maxSubagentDepth: 2, share: false,
+				managedWorktree: { provider: "native", cwd: path.join(root, "worktree") },
+			}));
+			const route = createNestedRun(runId, "complete", { sessionFile, asyncDir });
+
+			const result = await createExecutor(stateWithNestedRoute(route), [{ name: "worker", description: "Worker", prompt: "Do work" }])
+				.execute("resume", { action: "resume", id: runId, message: "continue", baseRef: "main" }, new AbortController().signal, undefined, ctx(root, parentSessionFile));
+
+			assert.equal(result.isError, true);
+			assert.match(text(result), /Cannot resume with baseRef/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+			fs.rmSync(asyncDir, { recursive: true, force: true });
 		}
 	});
 
@@ -604,7 +631,7 @@ describe("nested control routing", () => {
 	describe("resume of a run that a resume replaced", () => {
 		const accepted = /missing its required recovery identity/;
 		const refused = /not under that nested run's session directory/;
-		type RunSpec = { id: string; sessionFile: string; revivedFrom?: string; state?: "running" | "complete" | "stopped" };
+		type RunSpec = { id: string; sessionFile: string; revivedFrom?: string; state?: "running" | "complete" | "stopped"; parentRunId?: string };
 		const sessionFileIn = (root: string, ...dirs: string[]) => {
 			const sessionFile = path.join(root, ...dirs, "run-0", "session.jsonl");
 			fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
@@ -613,12 +640,13 @@ describe("nested control routing", () => {
 		};
 		const addRun = (route: ReturnType<typeof createNestedRoute>, run: RunSpec) => {
 			const state = run.state ?? "complete";
+			const parentRunId = run.parentRunId ?? route.rootRunId;
 			writeNestedEvent(route, {
 				type: state === "running" ? "subagent.nested.updated" : "subagent.nested.completed",
 				ts: 100,
-				parentRunId: route.rootRunId,
+				parentRunId,
 				parentStepIndex: 0,
-				child: { id: run.id, parentRunId: route.rootRunId, parentStepIndex: 0, depth: 1, path: [{ runId: route.rootRunId, stepIndex: 0 }], state, agent: "worker", ownerState: state === "running" ? "live" : "gone", sessionFile: run.sessionFile, ...(run.revivedFrom ? { revivedFrom: run.revivedFrom } : {}) },
+				child: { id: run.id, parentRunId, parentStepIndex: 0, depth: 1, path: [{ runId: parentRunId, stepIndex: 0 }], state, agent: "worker", ownerState: state === "running" ? "live" : "gone", sessionFile: run.sessionFile, ...(run.revivedFrom ? { revivedFrom: run.revivedFrom } : {}) },
 			});
 		};
 		const resume = async (root: string, target: string, runs: RunSpec[], outOfScope: RunSpec[] = []) => {
@@ -656,6 +684,24 @@ describe("nested control routing", () => {
 			assert.match(await resume(root, "r2", chain(2)), accepted);
 			assert.match(await resume(root, "r8", chain(8)), accepted);
 			assert.match(await resume(root, "r9", chain(9)), refused);
+		}));
+
+		it("accepts a restored-route source but refuses a sibling parent or foreign route", () => withRoot(async (root) => {
+			const parentSessionFile = path.join(root, "parent.jsonl");
+			fs.writeFileSync(parentSessionFile, "");
+			const sessionFile = sessionFileIn(root, "parent", "source");
+			for (const scope of ["owned", "sibling", "foreign"] as const) {
+				const route = createNestedRoute(`revived-${randomUUID()}`);
+				const original = createNestedRoute(`original-${randomUUID()}`);
+				const foreign = createNestedRoute(`foreign-${randomUUID()}`);
+				routeRoots.push(...[route, original, foreign].map(item => path.dirname(item.eventSink)));
+				addRun(route, { id: "replacement", sessionFile, revivedFrom: "source" });
+				addRun(scope === "foreign" ? foreign : original, { id: "source", sessionFile, ...(scope === "sibling" ? { parentRunId: "another-coordinator" } : {}) });
+				const runtime = { ...fanoutChildRuntime(route), revivedNestedScopes: [{ route: original, parentRunId: original.rootRunId }] };
+				const result = await createExecutor(stateWithNestedRoute(route), [{ name: "worker", description: "Worker", prompt: "Do work" }], false, undefined, runtime)
+					.execute("resume", { action: "resume", id: "replacement", message: "Continue the original conversation" }, new AbortController().signal, undefined, ctx(root, parentSessionFile));
+				assert.match(text(result), scope === "owned" ? accepted : refused, scope);
+			}
 		}));
 
 		it("refuses when the source is missing, out of scope, live, stopped, owns another file, or forms a cycle", () => withRoot(async (root) => {
@@ -871,7 +917,7 @@ describe("nested control routing", () => {
 			const makePi = () => ({
 				on() {},
 				events: { emit() {}, on() { return () => {}; } },
-				registerTool() { registrations.push("subagent"); },
+				registerTool(tool: { name: string }) { if (tool.name === "subagent") registrations.push(tool.name); },
 				getSessionName() { return "child"; },
 			}) as any;
 			const firstPi = makePi();

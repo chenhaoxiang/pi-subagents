@@ -6,161 +6,181 @@
 
 English | [中文](README.zh-CN.md)
 
-`pi-subagents` lets one Pi session delegate focused work to child agents with bounded authority, visible progress, supervision, and durable evidence.
+`pi-subagents` lets Pi delegate work to focused child agents. Use it for code review, scouting, implementation, parallel audits, saved workflows, background jobs, and anything else that benefits from a second or third set of model eyes.
 
-This repository is the maintained fork at:
+This repository is the maintained fork at <https://github.com/chenhaoxiang/pi-subagents> of [nicobailon/pi-subagents](https://github.com/nicobailon/pi-subagents).
 
-<https://github.com/chenhaoxiang/pi-subagents>
-
-Candidate `0.91.0-fork.1` integrates selected community 0.91 changes while retaining the maintained fork's heterogeneous-model fallback, idle-timeout, runner/host compatibility, UNKNOWN reconciliation and fail-closed recovery behavior. It preserves the 0.89.0-fork.4 Herdr/native-placement ownership fixes and does not migrate live sessions, wait stores or missions during source synchronization.
+Release candidate `0.91.0-fork.2` integrates community `main` through `5781b594` (the 0.91 nine typed tools, codemode support, remote Herdr Core placement, pane-placed resume, and workflow/resume fixes) while retaining the maintained fork's heterogeneous-model fallback, activity-based `idleTimeoutMs`, runner/Pi 1.x compatibility, UNKNOWN reconciliation, MCP readiness probe hardening, and deferred fork-copy deletion.
 
 ## Releases and branch policy
 
-The previous published release **0.90.0-fork.3** remains the installation and rollback baseline until this candidate completes review, CI and separate fixed-release publication.
-
 - `main`: our maintained integration and release branch, including fork fixes.
 - `upstream-main`: an exact mirror of the community's `main`, with no fork commits. Never install from this branch.
-- Changes enter `main` through reviewed pull requests; existing branches and history are retained.
+- Changes enter `main` through reviewed pull requests; existing branches and history are retained. Previous published **0.91.0-fork.1** remains available for rollback.
 
-Install the existing reproducible release (not the unpublished source candidate):
+Install the reproducible fork release:
 
 ```bash
-pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.1
+pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.2
 ```
 
-[GitHub Releases](https://github.com/chenhaoxiang/pi-subagents/releases) include the installable package tarball, a provenance manifest, and `SHA256SUMS`. These GitHub releases are not npm publications under the upstream author's namespace. See [release maintenance](docs/releasing.md) for asset installation and future releases.
+[GitHub Releases](https://github.com/chenhaoxiang/pi-subagents/releases) include the compiled installable tarball, a provenance manifest, and `SHA256SUMS`. These GitHub releases are not npm publications under the upstream author's namespace. See [release maintenance](docs/releasing.md) for asset installation and future releases.
+
+## What's new in 0.91
+
+https://github.com/user-attachments/assets/74410ddc-5e59-4dcd-94c8-c4d50519c2f3
+
+Your agent gets nine small tools in place of 0.90's one large tool and its skill. `subagent` starts children, and `subagent_agents`, `subagent_status`, `subagent_steer`, `subagent_resume`, `subagent_stop`, `subagent_wait`, `subagent_reply` and `subagent_workflow` manage them. Every field is declared, so the tools work the same on every model. Schedules, missions, agent files and the other rarely used features are tools that Pi's tool search loads only when your agent needs them. Once your agent delegates, it uses less than a third of the context 0.90 did (about 2,300 tokens for the nine tools and `contact_supervisor`), with every feature kept. In an interactive session, background runs without a `timeoutMs` no longer stop at 30 minutes; your agent gets a check-in instead. If your AGENTS.md, prompts or permission rules name the `subagent` tool or load the `pi-subagents` skill, see the [changelog](CHANGELOG.md) for what to change, and for everything else.
+
+## Install
+
+Prefer the pinned fork release above (`pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.2`) or verified tarball assets from [GitHub Releases](https://github.com/chenhaoxiang/pi-subagents/releases). Do not install `npm:pi-subagents` when you rely on maintained fork features.
 
 That is the only required step. pi-subagents needs Pi 1.2.0 or newer. Background children use the host's SDK: npm Pi keeps its detached Node runner; the official Pi 1.2.0 Linux x64 standalone release loads the same runner through Pi's embedded SDK, without a separate SDK install. See [Standalone background execution](docs/standalone-background.md) for the supported boundary and validation gate.
 
-## Install this fork
+## Try this first
 
-Do not use the community npm package when you need the fork behavior. Install this repository instead:
-
-```bash
-pi install git:github.com/chenhaoxiang/pi-subagents@main
-```
-
-For reproducible environments, pin the released tag shown above. Releases also provide a **compiled** package (`index.js`, API exports and runner files), not only a source-code archive. Download the tarball, manifest and checksums, verify them, extract into a permanent directory and `pi install /absolute/path/to/package`; see [release maintenance](docs/releasing.md).
-
-After installation, **restart Pi** to load the new runtime. Disk installation does not hot-upgrade active sessions; active sessions and children are never force-stopped by the installer.
-
-## Fork-specific behavior
-
-The fork integrates the selected community `0.91` fixes (with the fork-copy cleanup boundary above) and adds or maintains:
-
-- **Guarded heterogeneous model fallback** for native Pi children. Explicit fallback chains and the built-in pool advance only for provider/model failures that occur before child tool activity; each attempt remains visible as evidence.
-- **Activity-based `idleTimeoutMs`** for foreground and background children. Stream and tool lifecycle activity resets the inactivity window; this is not a wall-clock runtime cap.
-- **Runner and Pi 1.x compatibility** for long-lived parents and host layouts, with fail-closed handling for unknown or pre-1.0 layouts.
-- **Command supervision** for native children that are granted `bash` and `subagent_command`: inspect, yield, or cancel the child command without hiding it from the parent.
-- **Maintained background execution**, workflow recovery, model-scope handling, child-extension requirements, and Pi 1.0 clean-install compatibility from the synchronized community line.
-- **Fork unknown async-run recovery** that preserves explicit run identity and evidence when an async operation's execution or completion becomes unknown.
-
-The fork does not silently replay a child after tool side effects. Provider/model fallback is deliberately narrower than generic task retry.
-
-## Try it in plain language
-
-You do not need to create an agent file first:
+You do not need to create agents, write config, or learn slash commands. After installing, ask Pi in plain language:
 
 ```text
 Use reviewer to review this diff.
 ```
 
 ```text
-Ask oracle to challenge my plan before I implement it.
+Ask oracle for a second opinion on my current plan. Challenge assumptions and tell me what I might be missing.
 ```
 
 ```text
-Use scout to map the relevant code, then ask me only the questions that block implementation.
+Use scout to understand this code based on our discussion, then ask me clarification questions.
 ```
 
 ```text
-Run parallel reviewers for correctness, tests, and unnecessary complexity.
+Run parallel reviewers: one for correctness, one for tests, and one for unnecessary complexity.
 ```
 
-Delegation still requires authorization from the user or applicable project instructions. Complexity alone is not authorization.
+That is enough to start. Pi decides whether to call the `subagent` tool, which agent to use, and how to compose the work.
 
-## Built-in agents
+## How it works
 
-| Agent | Use it for |
-| --- | --- |
-| `scout` | Fast repository recon, entry points, data flow, and risks. |
-| `researcher` | Web or documentation research with sources. |
-| `evidence-auditor` | Checks whether important research claims are supported. |
-| `worker` | Bounded implementation work with tests and escalation. |
-| `reviewer` | Diff review, regression checks, and small fixes. |
-| `oracle` | A read-only second opinion before acting. |
-| `delegate` | A lightweight general delegate close to the parent session. |
+Pi is the parent session. A subagent is a focused child Pi session with its own job.
 
-## Execution modes
+When you ask for a subagent, Pi starts the child, gives it the task, and brings the result back. Foreground children run as sessions inside the parent Pi process and stream in the conversation. Background children run as sessions inside a detached runner process that keeps working and can be checked later.
 
-The extension supports:
+Every session without Pi's codemode declares nine small tools, plus `contact_supervisor`, and they never change during the session:
 
-- foreground child sessions that stream progress in the parent conversation;
-- background and asynchronous runs with durable status and result artifacts;
-- sequential chains, static parallel work, dynamic fan-out, and saved workflows;
-- managed worktrees for isolated implementation;
-- missions, schedules, acceptance evidence, structured output, and bounded result persistence;
-- external runners and machine placement where their contracts are explicitly configured.
+| Tool | What it does |
+|------|--------------|
+| `subagent` | Starts one child with `agent` and `task`, or several in parallel with `tasks`. A background run wakes your agent when it finishes. |
+| `subagent_agents` | Lists the agents you can launch, or describes one. |
+| `subagent_status` | Shows runs and child questions, or one run. |
+| `subagent_steer` | Redirects a running run. |
+| `subagent_resume` | Continues a finished or paused run. |
+| `subagent_stop` | Ends runs, or pauses them for a later resume. |
+| `subagent_wait` | Waits for runs to finish, when the same turn needs the result. |
+| `subagent_reply` | Answers a child's question. |
+| `subagent_workflow` | Runs a workflow script: steps in order, in parallel, or both. |
 
-When the host can add tools dynamically, a fresh session starts with the compact `subagents_enable` loader and exposes the full `subagent` schema on the next request after activation. Other hosts start with `subagent` immediately when changing the tool list would break prompt caching. `bg_wait` and supervisor replies are declared with delegation or registered background work; already-declared tools survive resume and reload.
+Together they take about 2,300 tokens per request (measured on Claude). In a test with no skills or project instructions, fresh agents asked to use subagents launched the right agents in all 12 sessions, and none of their calls to these tools failed ([how it was measured](docs/tool-reference.md#cold-start)). When to delegate is up to you and your project instructions; the tools only say what they do.
 
-## Visibility and control
+With Pi's codemode on at a session's first request, the session declares only `subagent` and `subagent_wait`, about 1,050 tokens per request, and your agent calls the other seven from codemode scripts; see [Configuration](docs/configuration.md#the-subagent-tools).
 
-Use natural language or the slash commands:
+Schedules, missions, worktree cleanup, agent files and the other rarely used features are tools of their own that are not declared up front. Your agent finds them with Pi's tool search, by what it wants to do, such as "schedule". pi-subagents adds Pi's tool search to the session for this, which adds about 267 tokens per request, and a search loads up to eight of these tools at once: about 2,800 tokens once per session on Claude, read from the prompt cache afterwards. Pi includes tool search unless it is started with `--no-extensions` or its settings remove it; then these tools are declared from the start and take about 4,100 tokens per request; see [Configuration](docs/configuration.md#the-subagent-tools).
+
+Installing the extension does not start an automatic reviewer in the background. If you want every implementation reviewed, say so in your prompt or project instructions:
 
 ```text
-/subagents-fleet
+When you finish implementing, run a reviewer subagent before summarizing.
+```
+
+### Delegating by default
+
+Paste this block into your project's `AGENTS.md` to make a session hand searches and larger changes to subagents without being asked, which keeps its own context small:
+
+```markdown
+## Delegation
+- Decide whether to delegate before you read any code.
+- Broad searches (where something is handled, every caller of a function): launch a `scout`.
+- A change that touches more than three files: launch a `worker` with the goal; don't read those files first.
+- Independent parts: one subagent each, launched in parallel.
+- A quick lookup in one file or a one-line edit: do it yourself.
+- Don't redo a subagent's work to check it; read only the lines its report cites.
+- You keep the decisions and write the final answer.
+```
+
+With it, broad searches went to a `scout` in every test run, and a change across seven files went to a `worker` on Claude Opus 5.5. Claude Sonnet 5 followed it for searches but made the larger change itself, and quick lookups and one-line fixes stayed in the parent on both models. [How it was measured](docs/delegation-recipe.md)
+
+## Builtin agents
+
+The extension ships with agents you can use immediately:
+
+| Agent | Use it when you want... |
+|-------|--------------------------|
+| `scout` | Fast local codebase recon: relevant files, entry points, data flow, risks. |
+| `researcher` | Web/docs research with sources and a concise research brief. Requires [pi-web-access in the child](docs/agents.md#web-research-prerequisites). |
+| `evidence-auditor` | Independently checks whether important research claims are supported by their sources. Requires [pi-web-access in the child](docs/agents.md#web-research-prerequisites). |
+| `worker` | Implementation work. Edits files, validates, escalates unapproved decisions instead of guessing. |
+| `reviewer` | Read-only code review against the task/plan, tests, edge cases, and simplicity. |
+| `oracle` | A second opinion before acting. Challenges assumptions without editing. |
+| `delegate` | A lightweight general delegate that behaves close to the parent session. |
+
+Rule of thumb: `scout` before you understand the code, `researcher` before you trust external facts, `evidence-auditor` before you rely on important research, `worker` to implement, `reviewer` to check, and `oracle` when the decision itself feels risky.
+
+## Common workflows
+
+The package includes `/council` and `council-mode`, plus documented model-based
+`council-*` profile examples that you add in your own agent directory.
+
+| Want | Ask naturally |
+|------|---------------|
+| Get a second opinion | "Ask oracle to review this plan and challenge assumptions." |
+| Solve a hard problem | "Use oracle to investigate this bug before we edit." |
+| Review a diff | "Use reviewer to review this diff." |
+| Run parallel reviewers | "Run reviewers for correctness, tests, and cleanup." |
+| Debate a material decision | "Use `/council` with model-based advisors to compare this decision." |
+| Implement then review | "Implement this, then review it." |
+| Review until clean | "Run a review loop on this change with a max of 3 rounds." |
+| Execute a plan carefully | "Have worker implement this approved plan, then run reviewers and apply the feedback." |
+| Scout before planning | "Use scout to inspect the auth flow before planning." |
+| Run in the background | "Run this in the background." |
+| Use a saved workflow | "Run the review chain on this branch." |
+| Browse agents | "Show me the available subagents." |
+| See running work | "Show active async runs." or "Show the subagent fleet." |
+| Check setup | Run `/subagents-doctor`. |
+
+For implementation work, the recommended loop is `clarify → scout → worker → fresh reviewers → worker`. Packaged prompt shortcuts like `/parallel-review` and `/review-loop` make these patterns repeatable — see [Workflows](https://github.com/nicobailon/pi-subagents/blob/main/docs/workflows.md).
+
+## Where running work shows up
+
+Foreground runs stream progress in the conversation. Background runs keep working after control returns to you.
+
+In the TUI, a persistent FleetView below the editor keeps active work visible. `/subagents-fleet` opens a live inspector where you can browse children, read transcripts, steer a running child, or stop a run. You can also just ask: "Show me the current async runs."
+
+Details, keybindings, and the machine-readable run artifacts are in [Observability](https://github.com/nicobailon/pi-subagents/blob/main/docs/observability.md).
+
+For bounded orchestration, `maxSubagentSpawnsPerRun` limits cumulative logical children in one run tree. It defaults to 64 and stays separate from active concurrency and the session-wide cumulative spawn budget. See [Configuration](https://github.com/nicobailon/pi-subagents/blob/main/docs/configuration.md#maxsubagentspawnsperrun).
+
+## If something feels off
+
+```text
 /subagents-doctor
-/subagents-guide workflows
 ```
 
-The Fleet view exposes active children, nested work, artifacts, attention requests, and controls. A background run should never become invisible: inspect its status, reply to its supervisor request, steer it, or stop it explicitly.
+It checks the setup of subagents and intercom.
 
-Important boundaries:
+For installed-version help, use `/subagents-guide [topic]`. The default topic is `overview`; available topics are `overview`, `workflows`, `agents`, `missions`, `observability`, `tool-reference`, `configuration`, `models`, `watchdog`, `extension-api`, and `council`.
 
-- Installed-version help is available through `/subagents-guide [topic]` or `subagent({ action: "guide", options: { topic: "workflows" } })`. The default topic is `overview`; available topics are `overview`, `workflows`, `agents`, `missions`, `observability`, `tool-reference`, `configuration`, `models`, `watchdog`, `extension-api`, and `council`.
+## Documentation
 
+The full reference lives in `docs/`:
 
-
-- `timeoutMs` / `maxRuntimeMs` are hard runtime limits;
-- `idleTimeoutMs` is inactivity-based and resets on meaningful stream/tool activity;
-- `bg_wait` waits for a specific background run and does not replace ordinary user-visible supervision;
-- acceptance, gates, and output artifacts are evidence contracts, not optimistic success strings.
-
-## Configuration and documentation
-
-Install-time configuration is read from the normal Pi settings and project files. The detailed reference lives in `docs/`:
-
-| Document | Coverage |
-| --- | --- |
-| [Agents](docs/agents.md) | Agent files, frontmatter, tools, extensions, and skills. |
-| [Models](docs/models.md) | Model selection, fallback chains, thinking levels, scopes, and profiles. |
-| [Workflows](docs/workflows.md) | Chains, parallel work, fan-out, worktrees, and recovery. |
-| [Watchdog](docs/watchdog.md) | Opt-in adversarial change review and scope monitoring. |
-| [Tool reference](docs/tool-reference.md) | `subagent`, management, status, control, gates, and runners. |
-| [Observability](docs/observability.md) | FleetView, artifacts, events, logs, and session sharing. |
-| [Missions](docs/missions.md) | Durable mission records, schedules, receipts, and recovery. |
-| [Configuration](docs/configuration.md) | `config.json` and environment variables. |
-| [Extension API](docs/extension-api.md) | RPC, delegation API, preflight, and trusted workflow resources. |
-| [Standalone execution](docs/standalone-background.md) | npm runner and Pi standalone compatibility boundaries. |
-
-## Development and tests
-
-```bash
-npm ci --ignore-scripts --no-audit --no-fund
-npm run typecheck
-npm run build:pkg
-npm run test:unit
-npm run test:integration
-npm run test:smoke:tool-activation
-```
-
-The repository's CI also runs clean-install checks against supported Pi host versions. Provider credentials and real production sessions are not required for the test suite.
-
-## Upstream synchronization
-
-The community source is configured as a read-only `upstream` remote. Fork changes are reviewed and merged into the maintained fork line; the fork `main` is the installation source. Do not replace the fork `main` with a pure community tree when fork-specific behavior is still required.
-
-## License
-
-MIT
+| Doc | What's in it |
+|-----|--------------|
+| [Agents](https://github.com/nicobailon/pi-subagents/blob/main/docs/agents.md) | Custom agents, frontmatter reference, overriding builtins, tools, extensions, skills, per-agent memory. |
+| [Models](https://github.com/nicobailon/pi-subagents/blob/main/docs/models.md) | Single-model selection and launch, defaults, per-role overrides, recommended tiering, thinking levels, model scope enforcement, profiles. |
+| [Workflows](https://github.com/nicobailon/pi-subagents/blob/main/docs/workflows.md) | Orchestration patterns, prompt shortcuts, scripted workflows, worktree isolation, child-to-parent coordination, the recursion guard. |
+| [Watchdog](https://github.com/nicobailon/pi-subagents/blob/main/docs/watchdog.md) | The opt-in adversarial change reviewer, scope monitoring, LSP checks, and child tool permissions. |
+| [Tool reference](https://github.com/nicobailon/pi-subagents/blob/main/docs/tool-reference.md) | The nine tools and their fields, the rarely used tools that tool search loads, launch options, acceptance gates, external CLI runners. |
+| [Observability](https://github.com/nicobailon/pi-subagents/blob/main/docs/observability.md) | FleetView, the fleet inspector, lifecycle artifacts, events, logs, session sharing. |
+| [Missions and schedules](https://github.com/nicobailon/pi-subagents/blob/main/docs/missions.md) | Durable mission records, delivery receipts, timed and recurring runs. |
+| [Configuration](https://github.com/nicobailon/pi-subagents/blob/main/docs/configuration.md) | Every `config.json` key and environment variable. |
+| [Extension API](https://github.com/nicobailon/pi-subagents/blob/main/docs/extension-api.md) | The RPC, delegation API, preflight, capability ceilings, [trusted workflow resources](docs/extension-api.md#trusted-workflow-resources), background-work providers, Herdr integration. |

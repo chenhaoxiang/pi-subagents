@@ -133,7 +133,7 @@ for (const { outcome, exitOwner } of [
 		fs.writeFileSync(path.join(agentDir, "agents", "continuity-probe.md"), "---\nname: continuity-probe\ndescription: Scripted continuity probe\ntools: read\n---\nReturn the synthetic evidence.\n");
 		fs.mkdirSync(path.join(agentDir, "extensions", "subagent"), { recursive: true });
 		fs.writeFileSync(path.join(agentDir, "extensions", "subagent", "config.json"), JSON.stringify({
-			toolActivation: "eager", completionBatch: { enabled: false }, intercomBridge: { mode: "off" },
+			completionBatch: { enabled: false }, intercomBridge: { mode: "off" },
 		}));
 		const mock = createMockPi();
 		const output = `Original ${outcome} evidence; not business approval.`;
@@ -179,7 +179,7 @@ for (const { outcome, exitOwner } of [
 			assert.equal(checkRecordedPidLiveness(runnerProcess), "alive", "the original runner must really start before parent exit");
 			assert.equal(fs.existsSync(release), false);
 			assert.equal(fs.existsSync(resultPath), false, "the gated child cannot have published a result before parent exit");
-			await refused("live-resume-refused", owner.call({ action: "resume", id: runId, message: "Must not duplicate a live child" }), /still running/);
+			await refused("live-resume-refused", owner.call({ id: runId, message: "Must not duplicate a live child" }, "subagent_resume"), /still running/);
 			const shutdown = save("shutdown", await owner.request("shutdown"));
 			assert.equal(notices(shutdown).length, 0);
 			if (exitOwner) await owner.exit();
@@ -189,11 +189,11 @@ for (const { outcome, exitOwner } of [
 			assert.notEqual(observer.pid, identity.pid);
 			assert.notEqual(observer.header.id, identity.header.id, "fresh manager must have a genuinely new header");
 			if (attachedRunnerLoss) await until("the native attached runner to exit with its Windows parent", () => checkRecordedPidLiveness(runnerProcess), (state) => state === "dead");
-			const activeRead = save("fresh-after-shutdown-status", await fresh.call({ action: "status", id: runId }));
+			const activeRead = save("fresh-after-shutdown-status", await fresh.call({ id: runId }, "subagent_status"));
 			assert.notEqual(activeRead.isError, true, text(activeRead));
 			assert.match(text(activeRead), attachedRunnerLoss ? /State: failed/ : /State: running/);
 			assert.equal(activeRead.details.recovery?.reason, "foreign_session");
-			const waiting = save("fresh-bg-wait", await fresh.call({ id: runId, timeoutMs: 1 }, "bg_wait"));
+			const waiting = save("fresh-bg-wait", await fresh.call({ id: runId, timeoutMs: 1 }, "subagent_wait"));
 			assert.match(text(waiting), /No active run matched/);
 
 			if (!attachedRunnerLoss) {
@@ -206,7 +206,7 @@ for (const { outcome, exitOwner } of [
 				assert.equal(read<AsyncStatus>(statusPath).state, "running");
 			}
 			assert.equal(mock.callCount(), 1);
-			await refused("fresh-resume-refused", fresh.call({ action: "resume", id: runId, message: "Must not take over the old child" }), /not found in the active session/);
+			await refused("fresh-resume-refused", fresh.call({ id: runId, message: "Must not take over the old child" }, "subagent_resume"), /not found in the active session/);
 
 			if (!attachedRunnerLoss) fs.writeFileSync(release, "finish the original child");
 			await until("the original result", () => fs.existsSync(resultPath), Boolean);
@@ -257,10 +257,10 @@ for (const { outcome, exitOwner } of [
 			const descriptorPath = recoveryDescriptorPath(DIRS.async, runId);
 			const descriptorHash = hash(descriptorPath);
 			const bindingHash = hash(path.join(asyncDir, "mission.json"));
-			const terminalRead = save("fresh-terminal-status", await fresh.call({ action: "status", id: runId }));
+			const terminalRead = save("fresh-terminal-status", await fresh.call({ id: runId }, "subagent_status"));
 			assert.match(text(terminalRead), new RegExp(`State: ${expectedState}`));
 			assert.ok(text(terminalRead).includes(`Result: ${resultPath}`));
-			const reconciled = save("fresh-terminal-reconcile", await fresh.call({ action: "reconcile", id: runId }));
+			const reconciled = save("fresh-terminal-reconcile", await fresh.call({ id: runId, view: "reconcile" }, "subagent_status"));
 			assert.notEqual(reconciled.isError, true, text(reconciled));
 			assert.match(text(reconciled), new RegExp(`State: ${expectedState}`));
 			assert.ok(text(reconciled).includes(`Result: ${resultPath}`));
@@ -275,12 +275,12 @@ for (const { outcome, exitOwner } of [
 			} else {
 				assert.equal(reconciled.details.lifecycleStatus?.processTerminal?.state, exitOwner ? "unknown" : "observed", "session shutdown keeps the host close observer; process exit leaves unobserved runner closure unknown");
 			}
-			const mission = save("fresh-mission-show", await fresh.call({ action: "mission.show", options: { missionId: launch.details.missionId } }));
+			const mission = save("fresh-mission-show", await fresh.call({ op: "show", missionId: launch.details.missionId }, "subagent_mission"));
 			assert.equal(mission.details.mission?.ownerSessionId, identity.sessionFile);
 			assert.equal(mission.details.mission?.status, expectedState === "complete" ? "waiting" : "failed");
 			assert.deepEqual(mission.details.mission?.runs.map((run) => run.runId), [runId]);
-			await refused("fresh-transcript-refused", fresh.call({ action: "status", id: runId, options: { view: "transcript" } }), /only available.*owned by the current session/);
-			await refused("fresh-terminal-resume-refused", fresh.call({ action: "resume", id: runId, message: "Do not revive this foreign terminal run" }), /not found in the active session/);
+			await refused("fresh-transcript-refused", fresh.call({ id: runId, view: "transcript" }, "subagent_status"), /only available.*owned by the current session/);
+			await refused("fresh-terminal-resume-refused", fresh.call({ id: runId, message: "Do not revive this foreign terminal run" }, "subagent_resume"), /not found in the active session/);
 			assert.equal(hash(resultPath), resultHash, "foreign observation cannot acknowledge or rewrite delivery");
 			const freshSnapshot = save("fresh-notifications", await fresh.request("snapshot"));
 			assert.equal(notices(freshSnapshot).length, 0, "fresh ownership does not steal the old completion wake");
@@ -303,7 +303,7 @@ for (const { outcome, exitOwner } of [
 			assert.equal(notices(delivered)[0]?.message.details?.runs?.[0]?.status, expectedState === "complete" ? "completed" : "failed");
 			await reopened.request("reload");
 			assert.equal(notices(await reopened.request("snapshot")).length, 1, "reload cannot deliver a duplicate notice");
-			const afterOwner = save("fresh-after-owner-return", await fresh.call({ action: "status", id: runId }));
+			const afterOwner = save("fresh-after-owner-return", await fresh.call({ id: runId }, "subagent_status"));
 			assert.match(text(afterOwner), new RegExp(`State: ${expectedState}`));
 			const outputLog = text(afterOwner).split("\n").find((line) => line.startsWith("Output: "))?.slice("Output: ".length);
 			assert.ok(outputLog);

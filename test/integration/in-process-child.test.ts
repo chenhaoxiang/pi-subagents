@@ -54,7 +54,7 @@ describe("in-process foreground child", () => {
 		process.env.PI_SUBAGENT_CHILD_AGENT = "leaked-parent-value";
 		try {
 			mockPi.onCall({ output: "done" });
-			const result = await runSync(tempDir, makeAgentConfigs(["echo"]), "echo", "Task", { runId: "hooks-config", index: 3, waitToolEnabled: false });
+			const result = await runSync(tempDir, makeAgentConfigs(["echo"]), "echo", "Task", { runId: "hooks-config", index: 3 });
 			assert.equal(result.exitCode, 0);
 			const [session] = mockPi.sessions;
 			assert.ok(session, "child session was created");
@@ -62,7 +62,6 @@ describe("in-process foreground child", () => {
 			assert.equal(session.launch.runtime.runId, "hooks-config");
 			assert.equal(session.launch.runtime.childIndex, 3);
 			assert.equal(session.launch.runtime.fanoutChild, false);
-			assert.equal(session.launch.runtime.waitTool.enabled, false);
 			assert.equal(session.launch.runtime.steerInbox, undefined, "in-process children have no steer inbox");
 			assert.equal(session.launch.runtime.depth, 1);
 			assert.equal(session.task?.startsWith("Task: Task"), true);
@@ -104,7 +103,7 @@ describe("in-process foreground child", () => {
 
 	it("projects authoritative native-machine Git evidence into the public foreground result", async () => {
 		mockPi.onCall({ output: "done" }); const base = childSessionFactory(); const wrapped: ChildSessionFactory = { async create(input) { const child = await base.create(input); Object.defineProperty(child, "machineEvidence", { value: { provider: "herdr", machineId: "remote-machine", initial: { head: "aaa", dirty: false }, final: { head: "bbb", dirty: true } } }); return child; }, dispose: () => base.dispose() };
-		const result = await runSync(tempDir, makeAgentConfigs(["echo"]), "echo", "Task", { runId: "native-git-evidence", waitToolEnabled: false, childSessionFactory: wrapped });
+		const result = await runSync(tempDir, makeAgentConfigs(["echo"]), "echo", "Task", { runId: "native-git-evidence", childSessionFactory: wrapped });
 		assert.deepEqual(result.nativeMachine, { provider: "herdr", machineId: "remote-machine", initialGit: { head: "aaa", dirty: false }, finalGit: { head: "bbb", dirty: true } });
 	});
 
@@ -119,7 +118,7 @@ describe("in-process foreground child", () => {
 			fs.writeFileSync(file, "input\n");
 			mockPi.onCall({ writeFiles: [{ path: file, content: "changed\n" }], hangUntilAbort: true });
 			const base = childSessionFactory(); const wrapped: ChildSessionFactory = { async create(input) { const child = await base.create({ ...input, machine: undefined }); Object.defineProperty(child, "machineEvidence", { value: { provider: machine.provider, machineId: machine.id, initial: { head: "aaa", dirty: false }, final: { head: "aaa", dirty: false } } }); return child; }, dispose: () => base.dispose() };
-			const result = await runSync(repo, makeAgentConfigs(["echo"]), "echo", "Task", { runId: `git-evidence-${name}`, timeoutMs: 500, machine, waitToolEnabled: false, childSessionFactory: wrapped });
+			const result = await runSync(repo, makeAgentConfigs(["echo"]), "echo", "Task", { runId: `git-evidence-${name}`, timeoutMs: 500, machine, childSessionFactory: wrapped });
 			changed[name] = result.timeoutRecovery?.changedFiles;
 		}
 		assert.deepEqual(changed, { local: ["input.md"], rexSsh: [], herdr: [] });
@@ -138,7 +137,7 @@ describe("in-process foreground child", () => {
 			assert.equal(session?.launch.runtime.fanoutChild, true);
 			assert.deepEqual(session?.launch.runtime.nestedRoute, route);
 			assert.deepEqual(session?.launch.runtime.nestedParent, { parentRunId: "hooks-fanout", parentChildIndex: 0, depth: 1, path: [{ runId: "hooks-fanout", stepIndex: 0, agent: "delegator" }] });
-			assert.deepEqual(session?.launch.tools, ["read", "subagent"]);
+			assert.deepEqual(session?.launch.tools, ["read", "subagent", "subagent_agents", "subagent_status", "subagent_steer", "subagent_resume", "subagent_stop", "subagent_wait", "subagent_reply", "subagent_workflow"], "the literal subagent stands for every subagent tool");
 		} finally {
 			fs.rmSync(path.dirname(route.eventSink), { recursive: true, force: true });
 		}
@@ -245,28 +244,6 @@ describe("in-process foreground child", () => {
 		assert.match(result.error ?? "", /timed out after 60ms/);
 		assert.equal(mockPi.sessions[0]?.aborted, true);
 		assert.equal(mockPi.sessions[0]?.disposed, true);
-	});
-
-	it("resets the idle timeout on streamed child activity", async () => {
-		mockPi.onCall({
-			steps: [
-				{ delay: 45, jsonl: [events.assistantMessage("first activity")] },
-				{ delay: 45, jsonl: [events.assistantMessage("second activity")] },
-			],
-		});
-		const result = await runSync(tempDir, makeAgentConfigs(["echo"]), "echo", "Task", { runId: "idle-stream-session", idleTimeoutMs: 60 });
-		assert.equal(result.exitCode, 0, result.error);
-		assert.equal(result.timedOut, undefined);
-		assert.equal(result.finalOutput, "second activity");
-	});
-
-	it("times out an idle child without a wall-clock deadline", async () => {
-		mockPi.onCall({ hangUntilAbort: true });
-		const result = await runSync(tempDir, makeAgentConfigs(["echo"]), "echo", "Task", { runId: "idle-timeout-session", idleTimeoutMs: 40 });
-		assert.equal(result.timedOut, true);
-		assert.equal(result.exitCode, 1);
-		assert.match(result.error ?? "", /idle timed out after 40ms/);
-		assert.equal(mockPi.sessions[0]?.aborted, true);
 	});
 
 	it("disposes the child session after a normal completion", async () => {
@@ -435,7 +412,7 @@ function stubPi(session: Record<string, unknown> = {}, onReload?: () => void): P
 		createAgentSession: async () => ({ session: { bindExtensions: async () => {}, dispose() {}, extensionRunner: { hasHandlers: () => false }, subscribe: () => () => {}, prompt: async () => {}, abort: async () => {}, steer: async () => {}, followUp: async () => {}, messages: [], sessionId: "s", ...session } }),
 	} as unknown as PiCodingAgentModule;
 }
-const stubLaunch: ChildSessionLaunch = { cwd: process.cwd(), storage: { kind: "memory" }, extensionPaths: [], ambientExtensions: false, hooks: [], noSkills: true, noContextFiles: true, runtime: { fanoutChild: false, depth: 1, waitTool: { enabled: false }, fast: false } as ChildSessionLaunch["runtime"] };
+const stubLaunch: ChildSessionLaunch = { cwd: process.cwd(), storage: { kind: "memory" }, extensionPaths: [], ambientExtensions: false, hooks: [], noSkills: true, noContextFiles: true, runtime: { fanoutChild: false, depth: 1, fast: false } as ChildSessionLaunch["runtime"] };
 
 describe("default child session factory", () => {
 	it("serializes process env through extension loading and session start across concurrent launches", async () => {

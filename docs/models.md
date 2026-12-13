@@ -1,13 +1,3 @@
----
-doc_type: reference
-project: workspace
-status: active
-truth_mode: maintained
-created: 2026-10-06
-verified: 2026-10-06
-verified_by: manual
----
-
 # Models
 
 How subagents pick models, and how to change that.
@@ -25,9 +15,7 @@ Precedence, strongest first: per-run override → provider-scoped role override 
 
 On the two Claude Code adapters a model is Claude Code's own alias or id rather than a Pi child model, so a value set for one of them resolves nothing against the registry. `subagents.defaultModel` is ignored there, because it is a default for Pi children. An explicit `agentOverrides.<name>.model` or agent frontmatter `model` is passed on as given, and Claude Code reports it when it does not recognize the value. See [agents](agents.md).
 
-Fallback precedence is independent for native Pi children: an agent's `fallbackModels` frontmatter or `agentOverrides.<name>.fallbackModels` wins; otherwise `subagents.fallbackModels` from project settings, then user settings, supplies the explicit chain; when none is configured, the built-in heterogeneous priority pool is used. Set `fallbackModels: []` to explicitly disable automatic fallback for a role. External runners reject this Pi-only field.
-
-Each native Pi launch resolves an ordered model chain. An agent's explicit `fallbackModels` list wins; when it is absent, the child uses the built-in heterogeneous priority pool and filters it against the active model registry. Provider/model failures before any child tool activity advance to the next candidate. Tool failures, context overflow, user interruption, run deadlines, and failures after tool activity remain terminal so the task is never blindly replayed after side effects. Every attempted model and skipped candidate is retained in the result evidence. Separately, a verified compaction abort after useful progress may continue the retained child session once on the same resolved model; this lifecycle recovery is distinct from model fallback.
+Each launch resolves one model. Provider errors, including HTTP 429 responses, are returned from that model rather than selecting another one. Separately, a verified compaction abort after useful progress may continue the retained child session once on the same resolved model; this lifecycle recovery preserves work and is not model fallback.
 
 Use `model: "inherit"` in agent frontmatter or `agentOverrides.<name>.model` to select the current parent session model explicitly.
 
@@ -43,8 +31,7 @@ In `~/.pi/agent/settings.json` (user) or the project config settings file (`.pi/
     "defaultProvider": "gpu-a",
     "agentOverrides": {
       "oracle": {
-        "model": "deepseek-v4-pro",
-        "fallbackModels": ["openai-codex/gpt-5.6-luna:low", "zai-coding-cn/glm-5.3"]
+        "model": "deepseek-v4-pro"
       },
       "worker": {
         "defaultProvider": "gpu-b"
@@ -82,7 +69,7 @@ For one run, put the override in the command:
 /run reviewer[model=anthropic/claude-sonnet-4:high] "Review this diff"
 ```
 
-For a persistent role override with an explicit fallback chain:
+For a persistent role override:
 
 ```json
 {
@@ -105,7 +92,7 @@ Set `fast: true` on a run, in agent frontmatter, or in `subagents.agentOverrides
 
 Fast applies to local native child turns using Pi's `openai-responses` or `openai-codex-responses` adapter. This includes `openai/*` with Sign in with ChatGPT or an API key, and legacy `openai-codex/*` where available. An explicit `service_tier` already on the request takes precedence.
 
-Fast rejects other APIs, unresolved or virtual model selections, provider-registered custom streams, and non-local or non-native runners. When the parent's model registry already shows the model uses another API, the launch fails before it starts; the remaining checks run when the child session opens. The existing `denyExtensions` policy still disallows Fast. Replacing the API implementation process-wide is outside this contract, as are Pi's own compaction and summary requests. Forwarding a tier does not guarantee the provider will serve it.
+Fast rejects other APIs, unresolved or virtual model selections, provider-registered custom streams, and non-local or non-native runners. When the parent's model registry already shows the model uses another API, the launch fails before it starts; the remaining checks run when the child session opens. A launch with `denyExtensions` refuses Fast, and Pi's own compaction and summary requests don't get the tier. Forwarding a tier does not guarantee the provider will serve it.
 
 ## Recommended model tiering (optional)
 
@@ -118,16 +105,7 @@ A setup that works well in practice: route agents by task shape instead of runni
 
 The routing rule: use the capability tiers (1–3) when the task is well-scoped, and the intent tier (4) when scoping or judging is the task itself.
 
-Fallback behavior is ordered and observable:
-
-- A custom agent's `fallbackModels` list is used exactly in the declared order.
-- If the list is omitted, the runtime uses the heterogeneous priority pool aligned with the local probe ladder: `codex-local/kimi-k3:high`, `codex-local/gpt-6.1-sol:xhigh`, `codex-local/gpt-6-astra:high`, `zai-coding-cn/glm-5.3:high`, then `codex-local/deepseek-flash:high`. `codex-local-8410/claude-opus-5-5` is intentionally excluded from automatic fallback and is used only when the operator explicitly requests Claude Opus 5.5 for pairing or review. The `qoder-cli` channel is not part of the default heterogeneous pool.
-- A candidate with the same model identity as the parent is deferred until every heterogeneous candidate has failed; it is a same-model fallback, not heterogeneous evidence.
-- Candidates unavailable in the active registry are skipped before launch and recorded as `skippedModels`.
-- A provider/model failure before tool activity advances to the next candidate. The result records `attemptedModels`, `modelAttempts`, and the final model.
-- Tool failures, context overflow, user cancellation, run deadlines, and failures after child tool activity do not replay the task on another model.
-
-This keeps automatic availability fallback while preserving the safety boundary that prevents replaying a task after it may have changed files or external state.
+Each launch resolves one model and starts the child once. Provider, authentication, quota, rate-limit, stream, empty-response, context-overflow, and provisioning failures are returned from that attempt. To try another model, the parent or operator must issue a later explicit launch.
 
 ## Thinking level defaults
 

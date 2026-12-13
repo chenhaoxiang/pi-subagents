@@ -20,16 +20,17 @@ import { formatHerdrMachineRunnerUnsupported, resolveHerdrMachinePlacement } fro
 import { buildRunnerChildLaunch } from "../../src/runs/background/runner-child-launch.ts";
 import { runChildSession } from "../../src/runs/background/run-child-session.ts";
 import { getAgentDir } from "../../src/shared/utils.ts";
-import registerHerdrPiBridge, { resolveRemoteHerdrResources } from "../../src/extension/herdr-pi-bridge.ts";
-import { withShortUnixSocketDir } from "../support/short-unix-socket-dir.ts";
+import registerHerdrPiBridge, { assertMachineLoadsSubagentOnlyExtensions, resolveRemoteHerdrResources } from "../../src/extension/herdr-pi-bridge.ts";
 import { executeAsyncSingle } from "../../src/runs/background/async-execution.ts";
 import { runSingleStepInner } from "../../src/runs/background/subagent-runner.ts";
 import { runSync } from "../../src/runs/foreground/execution.ts";
 import { DIRS } from "../../src/shared/types.ts";
 import { makeAgent } from "../support/helpers.ts";
+import * as agentsModule from "../../src/agents/agents.ts";
+import { DefaultPackageManager } from "@earendil-works/pi-coding-agent";
 
 const machine = { provider: "herdr" as const, id: "m1", label: "workmac", target: "remote.example", cwd: "/remote/repo" };
-const runtime = { runId: "run", agent: "worker", childIndex: 0, fanoutChild: false, depth: 1, maxDepth: 1, inheritProjectContext: true, inheritGlobalContext: true, inheritSkills: false, fast: false, waitTool: { enabled: true } };
+const runtime = { runId: "run", agent: "worker", childIndex: 0, fanoutChild: false, depth: 1, maxDepth: 1, inheritProjectContext: true, inheritGlobalContext: true, inheritSkills: false, fast: false };
 const packageVersion = (JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
 function launch(remote: boolean): ChildSessionLaunch { return { cwd: remote ? machine.cwd : "/local/repo", ...(remote ? { machine, remoteResources: { agent: "worker" } } : {}), storage: { kind: "memory" }, extensionPaths: [], ambientExtensions: true, hooks: [], noSkills: true, noContextFiles: true, tools: ["read"], runtime }; }
 const child: ChildSession = { subscribe: () => () => {}, prompt: async () => {}, steer: async () => {}, followUp: async () => {}, abort: async () => {}, dispose: async () => {}, messages: [], sessionFile: undefined, sessionId: "native", modelId: "provider/model" };
@@ -88,6 +89,11 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 		assert.deepEqual(built.session.remoteResources?.toolCeiling, ["read"]);
 	});
 
+	it("sends a remote fanout child every subagent tool name in its tool ceiling, so both ends need the typed tools", () => {
+		const built = buildRunnerChildLaunch({ agent: "worker", task: "inspect", machine, cwd: machine.cwd, tools: ["read", "subagent"], inheritProjectContext: true, inheritGlobalContext: true, inheritSkills: false }, { cwd: "/local/repo", id: "run-route", flatIndex: 0 }, { sessionEnabled: true, watchdogStatus() {} });
+		assert.deepEqual(built.session.remoteResources?.toolCeiling, ["read", "subagent", "subagent_agents", "subagent_status", "subagent_steer", "subagent_resume", "subagent_stop", "subagent_wait", "subagent_reply", "subagent_workflow"]);
+	});
+
 	it("skips a non-mandatory required child extension for a placed child but still refuses a mandatory one", () => {
 		const extensionPath = fs.realpathSync(new URL(import.meta.url));
 		const placed = (requiredExtensions: Array<{ id: string; path: string; requireForAllRunners?: true }>) => buildRunnerChildLaunch({ agent: "worker", task: "inspect", machine, cwd: machine.cwd, tools: ["read"], inheritProjectContext: true, inheritGlobalContext: true, inheritSkills: false, requiredExtensions }, { cwd: "/local/repo", id: "run-required", flatIndex: 0 }, { sessionEnabled: true, watchdogStatus() {} }).session;
@@ -96,6 +102,33 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 	});
 
 	it("projects native Git evidence through the detached child result", async () => { const built = buildRunnerChildLaunch({ agent: "worker", task: "inspect", machine, cwd: machine.cwd, tools: ["read"], inheritProjectContext: true, inheritGlobalContext: true, inheritSkills: false }, { cwd: "/local/repo", id: "run-native-result", flatIndex: 0 }, { sessionEnabled: true, watchdogStatus() {} }); const listeners = new Set<(event: any) => void>(); const placed: ChildSession = { ...child, machineEvidence: { provider: "herdr", machineId: "m1", initial: { head: "a", dirty: false }, final: { head: "b", dirty: true } }, subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); }, async prompt() { const message = { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } }; for (const listener of listeners) listener({ type: "message_end", message }); for (const listener of listeners) listener({ type: "agent_settled" }); } }; const result = await runChildSession({ factory: { async create() { return placed; }, async dispose() {} }, launch: built, prompt: "Task: inspect", appendChildEvent() {}, writeOutputLine() {} }); assert.deepEqual(result.nativeMachine, { provider: "herdr", machineId: "m1", initialGit: { head: "a", dirty: false }, finalGit: { head: "b", dirty: true } }); });
+
+	it("does not transfer a placed child's subagentOnlyExtensions, and still refuses explicit local extension paths", () => {
+		const build = (extra: { subagentOnlyExtensions?: string[]; extensions?: string[] }) => buildRunnerChildLaunch({ agent: "worker", task: "inspect", machine, cwd: machine.cwd, tools: ["read"], inheritProjectContext: true, inheritGlobalContext: true, inheritSkills: false, ...extra }, { cwd: "/local/repo", id: "run-subagent-only", flatIndex: 0 }, { sessionEnabled: true, watchdogStatus() {} }).session;
+		const placed = build({ subagentOnlyExtensions: ["npm:pi-lens", "/local/only.ts"] });
+		assert.deepEqual(placed.extensionPaths, []);
+		assert.doesNotThrow(() => serializeHerdrPiLaunch(placed));
+		assert.throws(() => serializeHerdrPiLaunch(build({ extensions: ["/local/explicit.ts"] })), /cannot transfer local extension paths/u);
+		const local = buildRunnerChildLaunch({ agent: "worker", task: "inspect", cwd: "/local/repo", tools: ["read"], inheritProjectContext: true, inheritGlobalContext: true, inheritSkills: false, subagentOnlyExtensions: ["npm:pi-lens"] }, { cwd: "/local/repo", id: "run-subagent-only-local", flatIndex: 0 }, { sessionEnabled: true, watchdogStatus() {} }).session;
+		assert.ok(local.extensionPaths.includes("npm:pi-lens"));
+	});
+
+	it("refuses a placed agent whose subagentOnlyExtensions the machine does not load as packages", () => {
+		const configured = () => new Set(["npm:pi-lens", "git:github.com/org/tools"]);
+		assert.doesNotThrow(() => assertMachineLoadsSubagentOnlyExtensions("reviewer", ["npm:pi-lens@1.2.3", "git:github.com/org/tools@v2", "https://github.com/org/tools"], configured));
+		assert.throws(() => assertMachineLoadsSubagentOnlyExtensions("reviewer", ["ssh://git@github.com/org/tools"], configured), /does not load as packages: ssh:\/\/git@github\.com\/org\/tools\. .*Sources are compared only as npm:<name>\[@<version>\], git:<host>\/<owner>\/<repo>\[@<ref>\] or https:\/\/<host>\/<owner>\/<repo>\./u);
+		assert.throws(() => assertMachineLoadsSubagentOnlyExtensions("reviewer", ["npm:pi-lens", "npm:pi-web-access"], configured), /does not load as packages: npm:pi-web-access\. Install them on the machine/u);
+		assert.throws(() => assertMachineLoadsSubagentOnlyExtensions("reviewer", ["./local.ts"], configured), /\.\/local\.ts/u);
+		assert.doesNotThrow(() => assertMachineLoadsSubagentOnlyExtensions("reviewer", [], () => { throw new Error("not read"); }));
+	});
+
+	it("reads a package source only in the plain forms whose identity is the one Pi gives it", () => {
+		// getPackageIdentity is private in Pi's types; this compares against Pi's own answer so a Pi change shows up here.
+		const { plainPackageIdentity } = agentsModule;
+		const pi = new DefaultPackageManager({ cwd: os.tmpdir(), agentDir: getAgentDir(), settingsManager: {} as never }) as unknown as { getPackageIdentity(source: string, scope: "user"): string };
+		for (const source of ["npm:pi-lens", "npm:pi-lens@1.2.3", "npm:@scope/pkg@^2.0.0", "npm:a.b_c~d", "git:github.com/a/b", "git:github.com/Org/Repo", "git:github.com/a/b@v1", "git:github.com/a_b/c.d", "git:github.com/a/b.git", "git:gitlab.com/a/b@v1.2", "git:bitbucket.org/a/b", "git:gist.github.com/a/b", "git:git.sr.ht/a/b", "git:codeberg.org/a/b", "git:example.com/A/B@main", "git:my-host.example.co/a/b", "https://github.com/a/b", "https://github.com/a/b.git@v1", "https://gitlab.com/Org/Repo", "https://example.com/a/b"]) assert.equal(plainPackageIdentity(source), pi.getPackageIdentity(source, "user"), source);
+		for (const source of [" npm:pi-lens", "npm: pi-lens", "npm:Pi-Lens", "ssh://git@github.com/a/b", "git://github.com/a/b", "http://github.com/a/b", "git:a/b", "git:github:a/b", "git:GitHub.com/a/b", "git:www.github.com/a/b", "https://www.github.com/a/b", "git:github.com/a/b.git.git", "git:gitlab.com/a/b/c", "git:gitlab.com/a/b@feature/x", "git:git@github.com:a/b", "git:github.com/a/b#v1", "https://127.0.0.1/a/b", "github:a/b", "./local"]) assert.equal(plainPackageIdentity(source), undefined, source);
+	});
 
 	it("keeps native launch data-only and rejects local resources, callbacks, fork files, and nested delegation", () => {
 		const clean = { ...launch(true), systemPrompt: "LOCAL_SECRET_PROMPT /Users/local/private" }; const wire = serializeHerdrPiLaunch(clean);
@@ -132,7 +165,7 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 		try {
 			const foreground = await runSync(process.cwd(), [makeAgent("worker")], "worker", "inspect", { machine: placed, cwd: remoteCwd, acceptance: false, childSessionFactory: factory });
 			assert.equal(foreground.exitCode, 0, foreground.error);
-			const background = await runSingleStepInner({ agent: "worker", task: "inspect", machine: placed, cwd: remoteCwd, context: "fresh", inheritProjectContext: true, inheritGlobalContext: true, inheritSkills: false, waitToolEnabled: false }, { cwd: process.cwd(), id: "placed-remote-cwd", flatIndex: 0, flatStepCount: 1, previousOutput: "", placeholder: "{previous}", outputFile: path.join(outputDir, "output.log"), sessionEnabled: false, childSessions: factory });
+			const background = await runSingleStepInner({ agent: "worker", task: "inspect", machine: placed, cwd: remoteCwd, context: "fresh", inheritProjectContext: true, inheritGlobalContext: true, inheritSkills: false }, { cwd: process.cwd(), id: "placed-remote-cwd", flatIndex: 0, flatStepCount: 1, previousOutput: "", placeholder: "{previous}", outputFile: path.join(outputDir, "output.log"), sessionEnabled: false, childSessions: factory });
 			assert.equal(background.exitCode, 0, background.error);
 			assert.deepEqual(launchedCwds, [remoteCwd, remoteCwd]);
 		} finally {
@@ -189,100 +222,8 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 	it("permits destructive cleanup only for the exact current terminal and pane", () => { assert.equal(ownsHerdrPane({ terminal_id: "term", pane_id: "pane" }, "term", "pane"), true); assert.equal(ownsHerdrPane({ terminal_id: "term", pane_id: "moved" }, "term", "pane"), false); assert.equal(ownsHerdrPane({ terminal_id: "reused", pane_id: "pane" }, "term", "pane"), false); assert.equal(ownsHerdrPane({}, "term", "pane"), false); });
 	it("starts immediately with one owner RPC and retains the exact requested argv", async () => { const methods: string[] = [], connection = { client: { async call(method: string) { methods.push(method); return { type: "agent_started", agent: { terminal_id: "term", pane_id: "pane" } }; } } }, owner = new (HerdrPlacedRunOwner as unknown as new (...args: unknown[]) => HerdrPlacedRunOwner)({ id: "m", target: "host", cwd: "/repo" }, "run", "/tmp/pi-subagents-herdr-owned", connection); owner.owned = { workspaceId: "w", tabId: "t", paneId: "pane" }; const started = await owner.start("claude", "a", ["--restricted"]); assert.deepEqual(methods, ["agent.start"]); assert.deepEqual(started.argv, ["claude", "--restricted"]); assert.deepEqual(owner.startedArgv, started.argv); });
 	it("ignores the superseded connection's disconnect callback during replacement", async () => { let lost!: (error: Error) => void, disconnected = 0; const original = { client: { async subscribe(filters: unknown, _listener: unknown, onDisconnect: (error: Error) => void) { assert.deepEqual(filters, [{ type: "pane.agent_status_changed", pane_id: "p" }, { type: "pane.closed" }, { type: "pane.moved" }]); lost = onDisconnect; return () => {}; } }, async close() { lost(new Error("superseded connection closed")); } }, replacement = { client: {}, async close() {} }, owner = new (HerdrPlacedRunOwner as unknown as new (...args: unknown[]) => HerdrPlacedRunOwner)(machine, "stale-disconnect", "/tmp/pi-subagents-herdr-stale", original); owner.owned = { workspaceId: "w", tabId: "t", paneId: "p" }; await owner.subscribe(() => {}, () => { disconnected++; }); await owner.replaceConnection({ connection: replacement as never, unsubscribe: () => {}, paneId: "p", state: "ready" }); assert.equal(disconnected, 0); assert.equal(owner.snapshot.connection, "connected"); });
-	it("requires complete pane and terminal identity before forwarding activity", async () => {
-		let delivered: ((event: unknown) => void) | undefined, activity = 0;
-		const connection = { client: { async subscribe(_filters: unknown, listener: (event: unknown) => void) { delivered = listener; return () => {}; } } };
-		const owner = new (HerdrPlacedRunOwner as unknown as new (...args: unknown[]) => HerdrPlacedRunOwner)(machine, "activity-filter", "/tmp/pi-subagents-herdr-activity", connection);
-		owner.owned = { workspaceId: "w", tabId: "t", paneId: "p" };
-		await owner.subscribe(() => { activity++; }, () => {});
-		const emit = (data: Record<string, unknown>) => delivered?.({ type: "pane.agent_status_changed", data });
-		const initialRevision = owner.snapshot.revision;
-		emit({ pane_id: "p", terminal_id: "wrong", agent_status: "working" });
-		emit({ pane_id: "p", terminal_id: "term", agent_status: "working" });
-		emit({ pane_id: "p", agent_status: "working" });
-		emit({ terminal_id: "term", agent_status: "working" });
-		assert.equal(activity, 0);
-		assert.equal(owner.snapshot.state, "ready");
-		assert.equal(owner.snapshot.revision, initialRevision);
-		owner.terminalId = "term";
-		owner.identity = { runId: "activity-filter", machineId: machine.id, target: machine.target, session: null, workspaceId: "w", tabId: "t", paneId: "p", terminalId: "term", agentName: "agent", nativeSessionId: "native", cwd: machine.cwd, runtimeDir: "/tmp/pi-subagents-herdr-activity" };
-		emit({ pane_id: "p", terminal_id: "wrong", agent_status: "working" });
-		emit({ pane_id: "other", terminal_id: "term", agent_status: "working" });
-		emit({ pane_id: "p", agent_status: "working" });
-		emit({ terminal_id: "term", agent_status: "working" });
-		emit({ pane_id: "p", terminal_id: "term", agent_status: "working" });
-		emit({ pane_id: "p", terminal_id: "term", agent_status: "working" });
-		assert.equal(activity, 1);
-		assert.equal(owner.snapshot.state, "working");
-	});
-	it("adopts a reconnected pane for status activity without duplicate callbacks", async () => {
-		const makeConnection = (onUnsubscribe?: () => void) => {
-			const listeners = new Set<(event: unknown) => void>();
-			return { listeners, client: { async subscribe(_filters: unknown, listener: (event: unknown) => void) { listeners.add(listener); return () => { listeners.delete(listener); onUnsubscribe?.(); }; } }, async close() {} };
-		};
-		let oldUnsubscribes = 0, activity = 0;
-		const original = makeConnection(() => { oldUnsubscribes++; }), replacement = makeConnection();
-		const owner = new (HerdrPlacedRunOwner as unknown as new (...args: unknown[]) => HerdrPlacedRunOwner)(machine, "reconnect-pane", "/tmp/pi-subagents-herdr-reconnect-pane", original);
-		owner.owned = { workspaceId: "w", tabId: "t", paneId: "p1" };
-		owner.terminalId = "term";
-		owner.identity = { runId: "reconnect-pane", machineId: machine.id, target: machine.target, session: null, workspaceId: "w", tabId: "t", paneId: "p1", terminalId: "term", agentName: "pi-r", nativeSessionId: "native", cwd: machine.cwd, runtimeDir: "/tmp/pi-subagents-herdr-reconnect-pane" };
-		await owner.subscribe(() => { activity++; }, () => {});
-		const originalListener = [...original.listeners][0]!;
-		const replacementUnsubscribe = await owner.host.subscribe(replacement as never, "p2", (event) => { if (owner.observeEvent(event)) activity++; }, () => {});
-		await owner.replaceConnection({ connection: replacement as never, unsubscribe: replacementUnsubscribe, paneId: "p2", state: "ready" });
-		originalListener({ type: "pane.agent_status_changed", data: { pane_id: "p2", terminal_id: "term", agent_status: "working" } });
-		assert.equal(activity, 0);
-		const emit = (data: Record<string, unknown>) => { for (const listener of replacement.listeners) listener({ type: "pane.agent_status_changed", data }); };
-		emit({ pane_id: "p2", terminal_id: "term", agent_status: "working" });
-		emit({ pane_id: "p1", terminal_id: "term", agent_status: "blocked" });
-		emit({ pane_id: "p2", terminal_id: "wrong", agent_status: "blocked" });
-		emit({ pane_id: "p2", terminal_id: "term", agent_status: "working" });
-		assert.equal(owner.owned?.paneId, "p2");
-		assert.equal(owner.identity?.paneId, "p2");
-		assert.equal(oldUnsubscribes, 1);
-		assert.equal(original.listeners.size, 0);
-		assert.equal(activity, 1);
-		assert.equal(owner.snapshot.state, "working");
-	});
-	it("rejects an initial subscription lost after acknowledgement before journal identity without forwarding matching events", async () => { let starts = 0, stops = 0, delivered!: (event: unknown) => void; const connection = { client: { async subscribe(_filters: unknown, listener: (event: unknown) => void, lost: (error: Error) => void) { delivered = listener; delivered({ type: "pane.agent_status_changed", data: { pane_id: "p", terminal_id: "term", agent_status: "working" } }); lost(new Error("post-ack loss")); return () => { stops++; }; } } }, owner = new (HerdrPlacedRunOwner as unknown as new (...args: unknown[]) => HerdrPlacedRunOwner)(machine, "initial-race", "/tmp/pi-subagents-herdr-race", connection); owner.owned = { workspaceId: "w", tabId: "t", paneId: "p" }; await assert.rejects(owner.subscribe(() => { starts++; }, () => { starts++; }), /post-ack loss/u); assert.equal(starts, 0); assert.equal(stops, 1); assert.equal(owner.snapshot.connection, "connected"); assert.equal(owner.snapshot.state, "ready"); });
-	it("preserves UNKNOWN/reconnect for an adopted current transport disconnect", async () => { let lost!: (error: Error) => void, delivered!: (event: unknown) => void, forwarded = 0, reconnects = 0; const connection = { client: { async subscribe(_filters: unknown, listener: (event: unknown) => void, onDisconnect: (error: Error) => void) { delivered = listener; lost = onDisconnect; return () => {}; } } }, owner = new (HerdrPlacedRunOwner as unknown as new (...args: unknown[]) => HerdrPlacedRunOwner)(machine, "adopted-disconnect", "/tmp/pi-subagents-herdr-adopted", connection); owner.owned = { workspaceId: "w", tabId: "t", paneId: "p" }; owner.terminalId = "term"; owner.identity = { runId: "adopted-disconnect", machineId: machine.id, target: machine.target, session: null, workspaceId: "w", tabId: "t", paneId: "p", terminalId: "term", agentName: "agent", nativeSessionId: "native", cwd: machine.cwd, runtimeDir: "/tmp/pi-subagents-herdr-adopted" }; await owner.subscribe(() => { forwarded++; }, () => { reconnects++; }); lost(new Error("adopted transport loss")); delivered({ type: "pane.agent_status_changed", data: { pane_id: "p", terminal_id: "term", agent_status: "working" } }); assert.equal(owner.snapshot.connection, "unknown"); assert.equal(owner.snapshot.state, "unknown"); assert.equal(forwarded, 0); assert.equal(reconnects, 1); });
-	it("fails and cleans an initial subscription lost after adoption but before journal identity", async () => {
-		let lost!: (error: Error) => void, stops = 0, disconnected = 0;
-		const connection = { client: { async subscribe(_filters: unknown, _listener: unknown, onDisconnect: (error: Error) => void) { lost = onDisconnect; return () => { stops++; }; } } };
-		const owner = new (HerdrPlacedRunOwner as unknown as new (...args: unknown[]) => HerdrPlacedRunOwner)(machine, "initial-post-adoption-race", "/tmp/pi-subagents-herdr-post-adoption-race", connection);
-		owner.owned = { workspaceId: "w", tabId: "t", paneId: "p" };
-		await owner.subscribe(() => {}, () => { disconnected++; });
-		lost(new Error("post-adoption loss"));
-		assert.equal(stops, 1);
-		assert.equal(disconnected, 0);
-		assert.equal(owner.snapshot.connection, "connected");
-		assert.throws(() => owner.journal({ runId: "initial-post-adoption-race", machineId: machine.id, target: machine.target, session: null, workspaceId: "w", tabId: "t", paneId: "p", terminalId: "term", agentName: "agent", nativeSessionId: "native", cwd: machine.cwd, runtimeDir: "/tmp/pi-subagents-herdr-post-adoption-race" }), /post-adoption loss/u);
-	});
+	it("rejects an initial subscription lost after acknowledgement but before adoption", async () => { let starts = 0, stops = 0; const connection = { client: { async subscribe(_filters: unknown, _listener: unknown, lost: (error: Error) => void) { lost(new Error("post-ack loss")); return () => { stops++; }; } } }, owner = new (HerdrPlacedRunOwner as unknown as new (...args: unknown[]) => HerdrPlacedRunOwner)(machine, "initial-race", "/tmp/pi-subagents-herdr-race", connection); owner.owned = { workspaceId: "w", tabId: "t", paneId: "p" }; await assert.rejects(owner.subscribe(() => {}, () => { starts++; }), /post-ack loss/u); assert.equal(starts, 0); assert.equal(stops, 1); assert.equal(owner.snapshot.connection, "connected"); });
 	it("never adopts a Pi reconnect candidate lost before subscribe returns", async () => { const identity: HerdrRunIdentity = { runId: "run_12345678", machineId: "m1", target: "remote", session: null, workspaceId: "w", tabId: "t", paneId: "p", terminalId: "term", agentName: "pi-r", nativeSessionId: "native", cwd: "/remote", runtimeDir: "/tmp/run" }; let connects = 0, closes = 0, replacements = 0; const fakeSession = { identity, evidenceCursor: 0, placementSnapshot: { connection: "unknown" }, host: herdrPaneHost, reconnect() {}, async replaceTransport() { replacements++; } } as never; const fakeBridge = () => ({ frames: [], failure: new Promise<never>(() => {}), listeners: { add(listener: (frame: unknown) => void) { listener({ type: "ready", configured: true, runId: identity.runId, nativeSessionId: identity.nativeSessionId, packageVersion, protocol: 1, evidenceCursor: 0, evidenceFloor: 0 }); }, delete() {} }, close() {} }) as never; const connect = async () => { connects++; return { endpoint: { session: null, protocol: 22, version: "0.9.0" }, client: { async call() { return { type: "session_snapshot", snapshot: { agents: [{ terminal_id: "term", pane_id: "p", agent_status: "idle" }] } }; }, async subscribe(_filters: unknown, _listener: unknown, lost: (error: Error) => void) { lost(new Error("post-ack Pi loss")); return () => {}; } }, async forwardRemoteSocket() { return { socketPath: "/unused", async close() {} }; }, async close() { closes++; } }; }; await assert.rejects(reconnectHerdrPiSession(fakeSession, { ...launch(true), machine: { ...machine, cwd: "/remote" } }, { connect: connect as never, discoverManifest: (() => ({ socketPath: "/remote/bridge", nativeSessionId: "native", packageVersion, protocol: 1 })) as never, createBridge: fakeBridge }), /post-ack Pi loss/u); assert.equal(replacements, 0); assert.equal(connects, 3); assert.equal(closes, 3); });
-	it("ignores a stale Pi transport error after a later replacement", async () => {
-		const identity: HerdrRunIdentity = { runId: "run_12345678", machineId: "m1", target: "remote", session: null, workspaceId: "w1", tabId: "t1", paneId: "p1", terminalId: "term1", agentName: "agent", nativeSessionId: "native1", cwd: "/remote", runtimeDir: "/tmp/run" };
-		let current = { endpoint: { session: null, protocol: 22, version: "0.9.0" } }, connects = 0, replacements = 0, marked = 0, reconnects = 0; const losses: Array<(error: Error) => void> = [];
-		const makeConnection = () => { const connection = { endpoint: current.endpoint, client: { async call() { return { type: "session_snapshot", snapshot: { agents: [{ terminal_id: "term1", pane_id: "p1", agent_status: "working" }] } }; }, async subscribe(_filters: unknown, _listener: unknown, lost: (error: Error) => void) { losses.push(lost); return () => {}; } }, async forwardRemoteSocket() { return { socketPath: "/unused", async close() {} }; }, async close() {} }; return connection; };
-		const fakeBridge = () => { const listeners = new Set<(frame: unknown) => void>(); return { frames: [], failure: new Promise<never>(() => {}), listeners: { add(listener: (frame: unknown) => void) { listeners.add(listener); listener({ type: "ready", configured: true, runId: identity.runId, nativeSessionId: identity.nativeSessionId, packageVersion, protocol: 1, evidenceCursor: 0, evidenceFloor: 0 }); }, delete(listener: (frame: unknown) => void) { listeners.delete(listener); } }, close() {} } as never; };
-		const owner = { identity, connection: makeConnection(), snapshot: { connection: "connected", state: "ready", identity, revision: 0 }, markConnectionUnknown(observed: unknown) { marked++; if (this.connection !== observed) return false; this.snapshot.connection = "unknown"; return true; } } as never;
-		const session = { identity, evidenceCursor: 0, host: herdrPaneHost, owner, get placementSnapshot() { return owner.snapshot; }, reconnect() { reconnects++; return Promise.resolve(); }, async replaceTransport(input: { connection: typeof owner.connection; paneId: string }) { replacements++; owner.connection = input.connection; owner.identity = { ...owner.identity, paneId: input.paneId }; this.identity = owner.identity; } } as never;
-		const connect = async () => { connects++; current = { endpoint: { session: null, protocol: 22, version: "0.9.0" } }; return makeConnection(); };
-		const dependencies = { connect: connect as never, discoverManifest: (() => ({ socketPath: "/remote/bridge", nativeSessionId: "native1", packageVersion, protocol: 1 })) as never, createBridge: fakeBridge };
-		await reconnectHerdrPiSession(session, { ...launch(true), machine: { ...machine, cwd: "/remote" } }, dependencies); await reconnectHerdrPiSession(session, { ...launch(true), machine: { ...machine, cwd: "/remote" } }, dependencies);
-		losses[0]!(new Error("late superseded Pi transport"));
-		assert.equal(connects, 2); assert.equal(replacements, 2); assert.equal(marked, 0); assert.equal(reconnects, 0);
-	});
-	it("drops a matching event queued after a Pi reconnect transport disconnect", async () => {
-		const identity: HerdrRunIdentity = { runId: "run_12345678", machineId: "m1", target: "remote", session: null, workspaceId: "w", tabId: "t", paneId: "p", terminalId: "term", agentName: "agent", nativeSessionId: "native", cwd: "/remote", runtimeDir: "/tmp/run" };
-		let delivered!: (event: unknown) => void, lost!: (error: Error) => void, observed = 0, marked = 0, reconnects = 0;
-		const connection = { endpoint: { session: null, protocol: 22, version: "0.9.0" }, client: { async call() { return { type: "session_snapshot", snapshot: { agents: [{ terminal_id: "term", pane_id: "p", agent_status: "working" }] } }; }, async subscribe(_filters: unknown, listener: (event: unknown) => void, disconnected: (error: Error) => void) { delivered = listener; lost = disconnected; return () => {}; } }, async forwardRemoteSocket() { return { socketPath: "/unused", async close() {} }; }, async close() {} };
-		const fakeBridge = () => ({ frames: [], failure: new Promise<never>(() => {}), listeners: { add(listener: (frame: unknown) => void) { listener({ type: "ready", configured: true, runId: identity.runId, nativeSessionId: identity.nativeSessionId, packageVersion, protocol: 1, evidenceCursor: 0, evidenceFloor: 0 }); }, delete() {} }, close() {} }) as never;
-		const owner = { identity, connection: {} as typeof connection, snapshot: { connection: "unknown", state: "unknown", identity, revision: 0 }, observeEvent() { observed++; return true; }, markConnectionUnknown(observedConnection: unknown) { marked++; if (this.connection !== observedConnection) return false; this.snapshot.connection = "unknown"; return true; } } as never;
-		const session = { identity, evidenceCursor: 0, host: herdrPaneHost, owner, get placementSnapshot() { return owner.snapshot; }, reconnect() { reconnects++; return Promise.resolve(); }, async replaceTransport(input: { connection: typeof connection; paneId: string }) { owner.connection = input.connection; owner.identity = { ...owner.identity, paneId: input.paneId }; this.identity = owner.identity; } } as never;
-		await reconnectHerdrPiSession(session, { ...launch(true), machine: { ...machine, cwd: "/remote" } }, { connect: (async () => connection) as never, discoverManifest: (() => ({ socketPath: "/remote/bridge", nativeSessionId: "native", packageVersion, protocol: 1 })) as never, createBridge: fakeBridge });
-		lost(new Error("current Pi transport loss")); delivered({ type: "pane.agent_status_changed", data: { pane_id: "p", terminal_id: "term", agent_status: "blocked" } });
-		assert.equal(marked, 1); assert.equal(reconnects, 1); assert.equal(observed, 0); assert.equal(owner.snapshot.connection, "unknown");
-	});
 	it("closes each adopted transport resource once when disposal races replacement", async () => { const identity: HerdrRunIdentity = { runId: "run_12345678", machineId: "m1", target: "remote", session: null, workspaceId: "w", tabId: "t", paneId: "p", terminalId: "term", agentName: "pi-r", nativeSessionId: "native", cwd: "/remote", runtimeDir: "/tmp/run" }; let releaseOld!: () => void, oldCloseStarted!: () => void, connectionCloses = 0, bridgeForwardCloses = 0, bridgeCloses = 0, unsubscribes = 0, cleanupCalls = 0; const oldClosePending = new Promise<void>((resolve) => { releaseOld = resolve; }), oldCloseEntered = new Promise<void>((resolve) => { oldCloseStarted = resolve; }); const adoptedBridge = { adopt: () => [], close() { bridgeCloses++; } } as unknown as BridgeChannel; const connection = { async close() { connectionCloses++; } } as never; let cleanupPromise: Promise<void> | undefined; const owner = { identity, connection: { async close() {} }, unsubscribe: () => {}, snapshot: { connection: "connected", state: "ready", identity, revision: 0 }, async replaceConnection(input: { connection: typeof connection; unsubscribe: () => void }) { const old = this.connection; this.connection = input.connection; this.unsubscribe = input.unsubscribe; await old.close(); }, cleanup() { return cleanupPromise ??= (async () => { cleanupCalls++; this.unsubscribe(); await this.connection.close(); })(); } } as unknown as HerdrPlacedRunOwner; const session = new HerdrPiSession(owner, { close: async () => { oldCloseStarted(); await oldClosePending; } }, { adopt: () => [], close() {} } as unknown as BridgeChannel, undefined, undefined, runtime); const replacing = session.replaceTransport({ connection, bridgeForward: { async close() { bridgeForwardCloses++; } }, bridge: adoptedBridge, unsubscribe() { unsubscribes++; }, paneId: "p2", cursor: 0, state: "working" }); await oldCloseEntered; await session.dispose(); releaseOld(); await replacing; assert.deepEqual({ connectionCloses, bridgeForwardCloses, bridgeCloses, unsubscribes, cleanupCalls }, { connectionCloses: 1, bridgeForwardCloses: 1, bridgeCloses: 1, unsubscribes: 1, cleanupCalls: 1 }); });
 	it("retries the identical start only after a transient rejection and fresh unoccupied pane proof", async () => { const methods: string[] = []; let starts = 0, now = 0; const connection = { client: { async call(method: string, params: unknown) { methods.push(method); if (method === "pane.get") return { type: "pane_info", pane: { pane_id: "pane", workspace_id: "w", tab_id: "t", agent: null, agent_session: null } }; if (++starts === 1) throw new Error("agent target pane pane is not an available shell"); assert.deepEqual(params, { name: "a", kind: "codex", pane_id: "pane", args: ["--sandbox", "read-only"], timeout_ms: 45_000 }); return { type: "agent_started", agent: { terminal_id: "term", pane_id: "pane" } }; } } }, owner = new (HerdrPlacedRunOwner as unknown as new (...args: unknown[]) => HerdrPlacedRunOwner)({ id: "m", target: "host", cwd: "/repo" }, "run", "/tmp/pi-subagents-herdr-owned", connection); owner.owned = { workspaceId: "w", tabId: "t", paneId: "pane" }; const result = await owner.start("codex", "a", ["--sandbox", "read-only"], { timeoutMs: 20, pollMs: 10, clock: { now: () => now, async wait(ms) { now += ms; } } }); assert.deepEqual(methods, ["agent.start", "pane.get", "agent.start"]); assert.equal(starts, 2); assert.deepEqual(result, { terminalId: "term", paneId: "pane", argv: ["codex", "--sandbox", "read-only"] }); });
 	it("does not retry a non-transient start error", async () => { let calls = 0; const connection = { client: { async call() { calls++; throw new Error("permission denied"); } } }, owner = new (HerdrPlacedRunOwner as unknown as new (...args: unknown[]) => HerdrPlacedRunOwner)({ id: "m", target: "host", cwd: "/repo" }, "run", "/tmp/pi-subagents-herdr-owned", connection); owner.owned = { workspaceId: "w", tabId: "t", paneId: "pane" }; await assert.rejects(owner.start("codex", "a", []), /permission denied/u); assert.equal(calls, 1); });
@@ -321,6 +262,15 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 		try { const defaults = resolveRemoteHerdrResources(remote, { agent: "defaults", toolCeiling: ["read"] }, ["read", "bash"]); assert.deepEqual(defaults.tools, ["read"]); assert.ok(defaults.systemPrompt.includes(`[Read from: ${path.join(remote, "remote-only.md")}]`)); assert.doesNotMatch(resolveRemoteHerdrResources(remote, { agent: "defaults", reads: false }, ["read"]).systemPrompt, /remote-only\.md/u); assert.deepEqual(resolveRemoteHerdrResources(remote, { agent: "wide", toolCeiling: ["read"] }, ["read", "bash"]).tools, ["read"]); } finally { fs.rmSync(remote, { recursive: true, force: true }); }
 	});
 
+	it("resolves a remote agent by its exact name before another agent's alias", () => {
+		const remote = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-alias-")); fs.mkdirSync(path.join(remote, ".git")); fs.mkdirSync(path.join(remote, ".pi", "agents"), { recursive: true });
+		fs.writeFileSync(path.join(remote, ".pi", "agents", "coder.md"), "---\nname: coder\ndescription: exact\n---\nEXACT\n");
+		fs.writeFileSync(path.join(remote, ".pi", "agents", "other.md"), "---\nname: other\ndescription: other\naliases: coder\n---\nOTHER\n");
+		fs.writeFileSync(path.join(remote, ".pi", "agents", "dup-a.md"), "---\nname: dup-a\ndescription: dup a\naliases: dup\n---\nA\n");
+		fs.writeFileSync(path.join(remote, ".pi", "agents", "dup-b.md"), "---\nname: dup-b\ndescription: dup b\naliases: dup\n---\nB\n");
+		try { const resolved = resolveRemoteHerdrResources(remote, { agent: "coder" }, ["read"]); assert.equal(resolved.agent, "coder"); assert.match(resolved.systemPrompt, /EXACT/u); assert.doesNotMatch(resolved.systemPrompt, /OTHER/u); assert.throws(() => resolveRemoteHerdrResources(remote, { agent: "dup" }, ["read"]), /not found unambiguously/u); } finally { fs.rmSync(remote, { recursive: true, force: true }); }
+	});
+
 	it("rejects Pi tool modifier entries in the remote agent's tools instead of filtering or activating them", () => {
 		const remote = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-modifiers-")); fs.mkdirSync(path.join(remote, ".git")); fs.mkdirSync(path.join(remote, ".pi", "agents"), { recursive: true });
 		fs.writeFileSync(path.join(remote, ".pi", "agents", "modifier.md"), "---\nname: modifier\ndescription: modifier\ntools: read, +codemode\n---\nModifier\n");
@@ -328,16 +278,86 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 		try { assert.throws(() => resolveRemoteHerdrResources(remote, { agent: "modifier", toolCeiling: ["read"] }, ["read", "bash"]), rejected); assert.throws(() => resolveRemoteHerdrResources(remote, { agent: "modifier" }, ["read", "bash"]), rejected); } finally { fs.rmSync(remote, { recursive: true, force: true }); }
 	});
 
+	it("admits a placed agent's subagentOnlyExtensions only when the machine's settings load the package's extensions in full", () => {
+		const remote = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-packages-")); fs.mkdirSync(path.join(remote, ".git")); fs.mkdirSync(path.join(remote, ".pi", "agents"), { recursive: true });
+		fs.writeFileSync(path.join(remote, ".pi", "agents", "lens-worker.md"), "---\nname: lens-worker\ndescription: lens\ntools: read\nsubagentOnlyExtensions: npm:pi-lens\n---\nLens\n");
+		fs.writeFileSync(path.join(remote, ".pi", "agents", "git-worker.md"), "---\nname: git-worker\ndescription: git\ntools: read\nsubagentOnlyExtensions: git:github.com/a/b\n---\nGit\n");
+		const projectSettings = path.join(remote, ".pi", "settings.json"), userSettings = path.join(getAgentDir(), "settings.json"), savedUser = fs.existsSync(userSettings) ? fs.readFileSync(userSettings, "utf8") : undefined;
+		const missing = /Remote agent '(?:lens|git)-worker' lists subagentOnlyExtensions this machine does not load as packages: (?:npm:pi-lens|git:github\.com\/a\/b)\. Install them on the machine/u;
+		const unreadable = /settings\.json lists the package .*, which this check cannot compare with certainty\. Write it as npm:<name>\[@<version>\], git:<host>\/<owner>\/<repo>\[@<ref>\] or https:\/\/<host>\/<owner>\/<repo> there/u;
+		const lens = (extra: Record<string, unknown> = {}) => ({ source: "npm:pi-lens", ...extra });
+		// [case, project packages, user packages, outcome]; the agent is lens-worker (npm:pi-lens), the project is trusted and Pi starts in the fixture root unless the case says otherwise.
+		const cases: [string, unknown[] | undefined, unknown[] | undefined, "admitted" | "refused" | "unreadable", { trusted?: boolean; cwd?: string; agent?: string }?][] = [
+			["project string with a version", ["npm:pi-lens@1.2.3"], undefined, "admitted"],
+			["project object without filters", [lens()], undefined, "admitted"],
+			["user string only", undefined, ["npm:pi-lens"], "admitted"],
+			["project autoload:false over a user string", [lens({ autoload: false })], ["npm:pi-lens"], "admitted"],
+			["project autoload:false with extensions [] over a user string", [lens({ autoload: false, extensions: [] })], ["npm:pi-lens"], "admitted"],
+			["project string over a user extensions []", ["npm:pi-lens"], [lens({ extensions: [] })], "admitted"],
+			["no entry", [], undefined, "refused"],
+			["extensions []", [lens({ extensions: [] })], undefined, "refused"],
+			["extensions with an exclusion", [lens({ extensions: ["!extensions/lens.ts"] })], undefined, "refused"],
+			["project extensions [] over a user string", [lens({ extensions: [] })], ["npm:pi-lens"], "refused"],
+			["project autoload:false delta excluding a file over a user string", [lens({ autoload: false, extensions: ["-extensions/lens.ts"] })], ["npm:pi-lens"], "refused"],
+			["user autoload:false", undefined, [lens({ autoload: false })], "refused"],
+			["user autoload:false with only skills", undefined, [lens({ autoload: false, skills: ["review"] })], "refused"],
+			["project autoload:false with no user entry", [lens({ autoload: false })], undefined, "refused"],
+			["project autoload:false over a user extensions []", [lens({ autoload: false })], [lens({ extensions: [] })], "refused"],
+			["user extensions [] listed before a user string", undefined, [lens({ extensions: [] }), "npm:pi-lens"], "refused"],
+			["project string in an untrusted project", ["npm:pi-lens"], undefined, "refused", { trusted: false }],
+			["project string in a parent directory's settings", ["npm:pi-lens"], undefined, "refused", { cwd: "sub" }],
+			["git agent, user git string with a ref", undefined, ["git:github.com/a/b@v1"], "admitted", { agent: "git-worker" }],
+			["git agent, user https string", undefined, ["https://github.com/a/b.git"], "admitted", { agent: "git-worker" }],
+			["git agent, project https extensions [] over a user git string", [{ source: "https://github.com/a/b", extensions: [] }], ["git:github.com/a/b"], "refused", { agent: "git-worker" }],
+			["local paths next to a user string", undefined, ["./local-ext", "~/other-ext", "/abs/ext", "npm:pi-lens"], "admitted"],
+			["an unreadable source in an untrusted project", [" npm:pi-lens"], ["npm:pi-lens"], "admitted", { trusted: false }],
+			// Pi reads each of these sources as a different package than a plain reading would, or as the same package under another spelling.
+			["user ' npm:pi-lens' with a leading space", undefined, [" npm:pi-lens"], "unreadable"],
+			["user ssh:// extensions [] before a user git string", undefined, [{ source: "ssh://git@github.com/a/b", extensions: [] }, "git:github.com/a/b"], "unreadable", { agent: "git-worker" }],
+			["project ssh:// extensions [] over a user git string", [{ source: "ssh://git@github.com/a/b", extensions: [] }], ["git:github.com/a/b"], "unreadable", { agent: "git-worker" }],
+			["project git:a/b extensions [] over a user https string", [{ source: "git:a/b", extensions: [] }], ["https://github.com/a/b"], "unreadable", { agent: "git-worker" }],
+			["user upper-case host extensions [] before a user git string", undefined, [{ source: "git:GitHub.com/a/b", extensions: [] }, "git:github.com/a/b"], "unreadable", { agent: "git-worker" }],
+		];
+		fs.mkdirSync(path.join(remote, "sub"));
+		try {
+			const outcomes = cases.map(([name, project, user, , options]) => {
+				fs.rmSync(projectSettings, { force: true }); if (project) fs.writeFileSync(projectSettings, JSON.stringify({ packages: project }));
+				fs.mkdirSync(path.dirname(userSettings), { recursive: true }); fs.writeFileSync(userSettings, JSON.stringify(user ? { packages: user } : {}));
+				try { resolveRemoteHerdrResources(options?.cwd ? path.join(remote, options.cwd) : remote, { agent: options?.agent ?? "lens-worker" }, ["read"], options?.trusted ?? true); return [name, "admitted"]; } catch (error) { if (missing.test(String(error))) return [name, "refused"]; assert.match(String(error), unreadable); return [name, "unreadable"]; }
+			});
+			assert.deepEqual(outcomes, cases.map(([name, , , outcome]) => [name, outcome]));
+		} finally { fs.rmSync(remote, { recursive: true, force: true }); if (savedUser === undefined) fs.rmSync(userSettings, { force: true }); else fs.writeFileSync(userSettings, savedUser); }
+	});
+
+	it("counts the machine's project packages for a placed child only when the machine's Pi trusts the project", { skip: process.platform === "win32" }, async () => {
+		const project = fs.mkdtempSync(path.join(os.tmpdir(), "pct-")); fs.mkdirSync(path.join(project, ".git")); fs.mkdirSync(path.join(project, ".pi", "agents"), { recursive: true });
+		fs.writeFileSync(path.join(project, ".pi", "agents", "lens-worker.md"), "---\nname: lens-worker\ndescription: lens\ntools: read\nsubagentOnlyExtensions: npm:pi-lens\n---\nLens\n"); fs.writeFileSync(path.join(project, ".pi", "settings.json"), JSON.stringify({ packages: ["npm:pi-lens"] }));
+		const old = { cwd: process.cwd(), mode: process.env[HERDR_PI_MODE_ENV], run: process.env[HERDR_PI_RUN_ENV], dir: process.env[HERDR_PI_RUNTIME_DIR_ENV] };
+		// The bridge resolves the agent and the settings in the cwd the machine's Pi started in.
+		const configure = async (runId: string, trusted: boolean) => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pct-run-")); process.env[HERDR_PI_MODE_ENV] = "1"; process.env[HERDR_PI_RUN_ENV] = runId; process.env[HERDR_PI_RUNTIME_DIR_ENV] = dir; const handlers = new Map<string, Function>(); let bridge: BridgeChannel | undefined;
+			const pi = { registerTool() {}, registerCommand() {}, on(name: string, handler: Function) { handlers.set(name, handler); }, getActiveTools: () => ["read"], setActiveTools() {} };
+			try {
+				registerHerdrPiBridge(pi as never); handlers.get("session_start")?.({}, { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/remote/session" }, isIdle: () => true, hasPendingMessages: () => false, isProjectTrusted: () => trusted, ui: { notify() {} } });
+				bridge = new BridgeChannel(path.join(dir, "bridge.sock"), runId);
+				return await Promise.race([bridge.configure({ agent: "lens-worker", toolCeiling: ["read"] }), bridge.failure]).then((frame) => `configured ${String(frame.agent)}`, (error: Error) => error.message);
+			} finally { bridge?.close(); handlers.get("session_shutdown")?.(); fs.rmSync(dir, { recursive: true, force: true }); }
+		};
+		try {
+			process.chdir(project);
+			assert.equal(await configure("run_trusted01", true), "configured lens-worker");
+			assert.match(await configure("run_untrust01", false), /does not load as packages: npm:pi-lens\./u);
+		} finally { process.chdir(old.cwd); old.mode === undefined ? delete process.env[HERDR_PI_MODE_ENV] : process.env[HERDR_PI_MODE_ENV] = old.mode; old.run === undefined ? delete process.env[HERDR_PI_RUN_ENV] : process.env[HERDR_PI_RUN_ENV] = old.run; old.dir === undefined ? delete process.env[HERDR_PI_RUNTIME_DIR_ENV] : process.env[HERDR_PI_RUNTIME_DIR_ENV] = old.dir; fs.rmSync(project, { recursive: true, force: true }); }
+	});
+
 	it("preserves canonical contact_supervisor progress and structured-interview semantics", { skip: process.platform === "win32" }, async () => {
-		await withShortUnixSocketDir("pi-herdr-supervisor-", ["bridge.sock"], async (dir) => {
-			const old = { mode: process.env[HERDR_PI_MODE_ENV], run: process.env[HERDR_PI_RUN_ENV], dir: process.env[HERDR_PI_RUNTIME_DIR_ENV] }; process.env[HERDR_PI_MODE_ENV] = "1"; process.env[HERDR_PI_RUN_ENV] = "run_supervisor1"; process.env[HERDR_PI_RUNTIME_DIR_ENV] = dir; const handlers = new Map<string, Function>(); let tool: any; let command: any; let socket: net.Socket | undefined;
-			// The active tool set lives on the Pi API; the event context does not carry it.
-			let activeTools = ["read", "bash"]; const pi = { registerTool(value: unknown) { tool = value; }, registerCommand(_name: string, value: unknown) { command = value; }, on(name: string, handler: Function) { handlers.set(name, handler); }, getActiveTools: () => [...activeTools], setActiveTools(value: string[]) { activeTools = [...value]; } };
-			try { registerHerdrPiBridge(pi as never); const ctx = { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/remote/session" }, model: { provider: "p", id: "m" }, isIdle: () => true, hasPendingMessages: () => false }; handlers.get("session_start")?.({}, ctx); socket = net.createConnection(path.join(dir, "bridge.sock")); const decoder = new HerdrPiFrameDecoder(); const frames: any[] = []; socket.on("data", (chunk) => frames.push(...decoder.push(chunk))); await new Promise<void>((resolve) => socket!.once("connect", resolve)); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "configure", requestId: "cfg", resources: { agent: "worker", toolCeiling: ["read"] } })); await new Promise((resolve) => setTimeout(resolve, 30)); assert.deepEqual(frames.find((frame) => frame.type === "ready")?.tools, ["read", "bash"]); assert.deepEqual(frames.find((frame) => frame.type === "configured")?.tools, ["read"]);
-				const progressPromise = tool.execute("tc1", { reason: "progress_update", message: "halfway" }); await new Promise((resolve) => setTimeout(resolve, 10)); const progressRequest = frames.find((frame) => frame.type === "supervisor-request" && frame.reason === "progress_update"); assert.equal(progressRequest?.expectsReply, false); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "supervisor-delivered", requestId: progressRequest.requestId })); const progress = await progressPromise; assert.equal(progress.details.delivered, true);
-				const interviewPromise = tool.execute("tc2", { reason: "interview_request", interview: { title: "Choose", questions: [{ id: "x" }] } }); await new Promise((resolve) => setTimeout(resolve, 10)); const request = frames.find((frame) => frame.type === "supervisor-request" && frame.reason === "interview_request"); assert.deepEqual(request.interview, { title: "Choose", questions: [{ id: "x" }] }); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "prepare", requestId: "reply_1", operation: "supervisor-reply", supervisorId: request.requestId, text: '{"x":"yes"}' })); await new Promise((resolve) => setTimeout(resolve, 10)); await command.handler("reply_1", ctx); const interview = await interviewPromise; assert.deepEqual(interview.details.structuredReply, { x: "yes" }); socket.destroy(); handlers.get("session_shutdown")?.(); }
-			finally { socket?.destroy(); handlers.get("session_shutdown")?.(); old.mode === undefined ? delete process.env[HERDR_PI_MODE_ENV] : process.env[HERDR_PI_MODE_ENV] = old.mode; old.run === undefined ? delete process.env[HERDR_PI_RUN_ENV] : process.env[HERDR_PI_RUN_ENV] = old.run; old.dir === undefined ? delete process.env[HERDR_PI_RUNTIME_DIR_ENV] : process.env[HERDR_PI_RUNTIME_DIR_ENV] = old.dir; }
-		});
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-supervisor-")); const old = { mode: process.env[HERDR_PI_MODE_ENV], run: process.env[HERDR_PI_RUN_ENV], dir: process.env[HERDR_PI_RUNTIME_DIR_ENV] }; process.env[HERDR_PI_MODE_ENV] = "1"; process.env[HERDR_PI_RUN_ENV] = "run_supervisor1"; process.env[HERDR_PI_RUNTIME_DIR_ENV] = dir; const handlers = new Map<string, Function>(); let tool: any; let command: any; let socket: net.Socket | undefined;
+		// The active tool set lives on the Pi API; the event context does not carry it.
+		let activeTools = ["read", "bash"]; const pi = { registerTool(value: unknown) { tool = value; }, registerCommand(_name: string, value: unknown) { command = value; }, on(name: string, handler: Function) { handlers.set(name, handler); }, getActiveTools: () => [...activeTools], setActiveTools(value: string[]) { activeTools = [...value]; } };
+		try { registerHerdrPiBridge(pi as never); const ctx = { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/remote/session" }, model: { provider: "p", id: "m" }, isIdle: () => true, hasPendingMessages: () => false }; handlers.get("session_start")?.({}, ctx); socket = net.createConnection(path.join(dir, "bridge.sock")); const decoder = new HerdrPiFrameDecoder(); const frames: any[] = []; socket.on("data", (chunk) => frames.push(...decoder.push(chunk))); await new Promise<void>((resolve) => socket!.once("connect", resolve)); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "configure", requestId: "cfg", resources: { agent: "worker", toolCeiling: ["read"] } })); await new Promise((resolve) => setTimeout(resolve, 30)); assert.deepEqual(frames.find((frame) => frame.type === "ready")?.tools, ["read", "bash"]); assert.deepEqual(frames.find((frame) => frame.type === "configured")?.tools, ["read"]);
+			const progressPromise = tool.execute("tc1", { reason: "progress_update", message: "halfway" }); await new Promise((resolve) => setTimeout(resolve, 10)); const progressRequest = frames.find((frame) => frame.type === "supervisor-request" && frame.reason === "progress_update"); assert.equal(progressRequest?.expectsReply, false); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "supervisor-delivered", requestId: progressRequest.requestId })); const progress = await progressPromise; assert.equal(progress.details.delivered, true);
+			const interviewPromise = tool.execute("tc2", { reason: "interview_request", interview: { title: "Choose", questions: [{ id: "x" }] } }); await new Promise((resolve) => setTimeout(resolve, 10)); const request = frames.find((frame) => frame.type === "supervisor-request" && frame.reason === "interview_request"); assert.deepEqual(request.interview, { title: "Choose", questions: [{ id: "x" }] }); socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_supervisor1", type: "prepare", requestId: "reply_1", operation: "supervisor-reply", supervisorId: request.requestId, text: '{"x":"yes"}' })); await new Promise((resolve) => setTimeout(resolve, 10)); await command.handler("reply_1", ctx); const interview = await interviewPromise; assert.deepEqual(interview.details.structuredReply, { x: "yes" }); socket.destroy(); handlers.get("session_shutdown")?.(); }
+		finally { socket?.destroy(); handlers.get("session_shutdown")?.(); old.mode === undefined ? delete process.env[HERDR_PI_MODE_ENV] : process.env[HERDR_PI_MODE_ENV] = old.mode; old.run === undefined ? delete process.env[HERDR_PI_RUN_ENV] : process.env[HERDR_PI_RUN_ENV] = old.run; old.dir === undefined ? delete process.env[HERDR_PI_RUNTIME_DIR_ENV] : process.env[HERDR_PI_RUNTIME_DIR_ENV] = old.dir; fs.rmSync(dir, { recursive: true, force: true }); }
 	});
 
 	it("stops the placed child's turn on an abort request", { skip: process.platform === "win32" }, async () => {
@@ -504,6 +524,18 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 		} finally { socket?.destroy(); handlers.get("session_shutdown")?.(); old.mode === undefined ? delete process.env[HERDR_PI_MODE_ENV] : process.env[HERDR_PI_MODE_ENV] = old.mode; old.run === undefined ? delete process.env[HERDR_PI_RUN_ENV] : process.env[HERDR_PI_RUN_ENV] = old.run; old.dir === undefined ? delete process.env[HERDR_PI_RUNTIME_DIR_ENV] : process.env[HERDR_PI_RUNTIME_DIR_ENV] = old.dir; fs.rmSync(dir, { recursive: true, force: true }); }
 	});
 
+	it("sends a configure failure's reason to the parent instead of only closing the connection", { skip: process.platform === "win32" }, async () => {
+		// Short prefix: the bridge socket lives under this dir, and macOS caps Unix socket paths at 104 bytes.
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pcf-")); const old = { mode: process.env[HERDR_PI_MODE_ENV], run: process.env[HERDR_PI_RUN_ENV], dir: process.env[HERDR_PI_RUNTIME_DIR_ENV] }; process.env[HERDR_PI_MODE_ENV] = "1"; process.env[HERDR_PI_RUN_ENV] = "run_cfgfail01"; process.env[HERDR_PI_RUNTIME_DIR_ENV] = dir; const handlers = new Map<string, Function>(); let bridge: BridgeChannel | undefined;
+		const pi = { registerTool() {}, registerCommand() {}, on(name: string, handler: Function) { handlers.set(name, handler); }, getActiveTools: () => ["read"], setActiveTools() {} };
+		try {
+			registerHerdrPiBridge(pi as never); handlers.get("session_start")?.({}, { sessionManager: { getSessionId: () => "native", getSessionFile: () => "/remote/session" }, model: { provider: "p", id: "m" }, isIdle: () => true, hasPendingMessages: () => false });
+			bridge = new BridgeChannel(path.join(dir, "bridge.sock"), "run_cfgfail01");
+			await assert.rejects(Promise.race([bridge.configure({ agent: "no-such-agent-xyz", toolCeiling: ["read"] }), bridge.failure]), /Remote Pi could not configure the child: .*no-such-agent-xyz/u);
+			await assert.rejects(bridge.failure, /could not configure the child/u);
+		} finally { bridge?.close(); handlers.get("session_shutdown")?.(); old.mode === undefined ? delete process.env[HERDR_PI_MODE_ENV] : process.env[HERDR_PI_MODE_ENV] = old.mode; old.run === undefined ? delete process.env[HERDR_PI_RUN_ENV] : process.env[HERDR_PI_RUN_ENV] = old.run; old.dir === undefined ? delete process.env[HERDR_PI_RUNTIME_DIR_ENV] : process.env[HERDR_PI_RUNTIME_DIR_ENV] = old.dir; fs.rmSync(dir, { recursive: true, force: true }); }
+	});
+
 	it("forwards a placed child's tool calls to the parent session, keeping oversized args under the frame cap", { skip: process.platform === "win32" }, async () => {
 		// Short prefix: the bridge socket lives under this dir, and macOS caps Unix socket paths at 104 bytes.
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pte-")); const old = { mode: process.env[HERDR_PI_MODE_ENV], run: process.env[HERDR_PI_RUN_ENV], dir: process.env[HERDR_PI_RUNTIME_DIR_ENV] }; process.env[HERDR_PI_MODE_ENV] = "1"; process.env[HERDR_PI_RUN_ENV] = "run_toolevt01"; process.env[HERDR_PI_RUNTIME_DIR_ENV] = dir; const handlers = new Map<string, Function>(); let bridge: BridgeChannel | undefined; let session: HerdrPiSession | undefined;
@@ -570,8 +602,7 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 	});
 
 	it("keeps an accepted public prompt pending across transport replacement and replay without redispatch", { skip: process.platform === "win32" }, async () => {
-		await withShortUnixSocketDir("pi-herdr-replay-", ["one.sock", "two.sock"], async (dir) => {
-		const one = path.join(dir, "one.sock"); const two = path.join(dir, "two.sock"); let firstSocket: net.Socket | undefined; let requestId = ""; let dispatches = 0;
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-herdr-replay-")); const one = path.join(dir, "one.sock"); const two = path.join(dir, "two.sock"); let firstSocket: net.Socket | undefined; let requestId = ""; let dispatches = 0;
 		const server1 = net.createServer((socket) => { firstSocket = socket; let text = ""; socket.on("data", (chunk) => { text += chunk; const line = text.split("\n").find(Boolean); if (!line) return; const frame = JSON.parse(line); requestId = frame.requestId; socket.write(encodeHerdrPiFrame({ protocol: 1, runId: "run_12345678", type: "prepared", requestId, nativeSessionId: "native1", cursor: 1 })); }); }); await new Promise<void>((resolve) => server1.listen(one, resolve));
 		const frame = (value: Record<string, unknown>) => encodeHerdrPiFrame({ protocol: 1, runId: "run_12345678", nativeSessionId: "native1", ...value }), event = (cursor: number) => frame({ type: "event", cursor, event: { type: "tool_execution_start", toolName: "read", args: { path: `file-${cursor}` } } });
 		let secondSocket: net.Socket | undefined; const server2 = net.createServer((socket) => { secondSocket = socket; socket.write(Buffer.concat([frame({ type: "accepted", requestId, cursor: 2 }), frame({ type: "settled", requestId, cursor: 3, idle: true, pending: false }), frame({ type: "ready", configured: true, packageVersion, evidenceCursor: 3, evidenceFloor: 1, cursor: 4 }), event(5)])); }); await new Promise<void>((resolve) => server2.listen(two, resolve));
@@ -582,7 +613,6 @@ describe("pane-native Herdr placement public contracts", { skip: process.platfor
 		let next: BridgeChannel | undefined; session.armReconnect(() => reconnectHerdrPiSession(session, { ...launch(true), machine: { ...machine, cwd: "/remote" } }, { connect: (async () => reconnectConnection) as never, discoverManifest: (async () => ({ socketPath: "/remote/bridge" })) as never, createBridge: (socketPath, runId) => next = new BridgeChannel(socketPath, runId) }));
 		let settles = 0; const seen: string[] = []; let liveSeen!: () => void; const live = new Promise<void>((resolve) => { liveSeen = resolve; }); session.subscribe((value) => { if (value.type === "agent_settled") settles++; if (value.type === "tool_execution_start") { seen.push((value as { args: { path: string } }).args.path); if (seen.includes("file-6")) liveSeen(); } });
 		try { await session.prompt("work"); secondSocket!.write(event(6)); await live; assert.equal(dispatches, 1); assert.equal(settles, 1); assert.deepEqual(seen, ["file-5", "file-6"]); assert.equal(session.placementSnapshot.connection, "connected"); assert.deepEqual([bridge.frames.length, next?.frames.length], [0, 0]); } finally { await session.dispose(); await Promise.all([new Promise<void>((resolve) => server1.close(() => resolve())), new Promise<void>((resolve) => server2.close(() => resolve()))]); fs.rmSync(dir, { recursive: true, force: true }); }
-		});
 	});
 	it("delivers more than 1,024 live frames to an attached session once, in order, without retaining them", async () => {
 		const mock = mockBridgeSockets();

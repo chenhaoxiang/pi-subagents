@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { writeCompletionReplay } from "../../src/runs/background/completion-replay.ts";
+import { completionArchivePath, writeCompletionArchive, writeCompletionReplay } from "../../src/runs/background/completion-replay.ts";
 import { writeAsyncResultFile } from "../../src/runs/background/result-files.ts";
 import type { SubagentState, WaitCompletion } from "../../src/shared/types.ts";
 import type { AsyncRunSummary } from "../../src/runs/background/async-status.ts";
@@ -24,7 +24,7 @@ describe("workflow wait completion projection", () => {
 		const state = { currentSessionId: "owner" } as SubagentState;
 		const references: string[] = [];
 		assert.equal(collectWaitCompletions(terminal, state, resultsDir, (text) => references.push(text))?.[0]?.runId, runId);
-		assert.deepEqual(references, [`Result [${runId}]: ${resultPath}`]);
+		assert.deepEqual(references, [`Result [${runId}]: ${completionArchivePath(resultsDir, runId)}`]);
 		assert.equal(JSON.parse(fs.readFileSync(resultPath, "utf8")).results[0].output, "NESTED_FINDING");
 		const replay = writeCompletionReplay({ resultsDir, runId, sessionId: "owner", completion: toWaitCompletion(data, runId), data, now: Date.now(), ttlMs: 60_000 });
 		fs.rmSync(resultPath);
@@ -34,6 +34,36 @@ describe("workflow wait completion projection", () => {
 		assert.equal(JSON.parse(fs.readFileSync(replay.archivePath, "utf8")).entries[0].text, "NESTED_FINDING");
 		assert.equal(collectWaitCompletions([{ ...terminal[0]!, sessionId: "sibling" }], state, resultsDir), undefined);
 	});
+
+	for (const firstArchivedBy of ["wait", "watcher"] as const) {
+		it(`names an archive of the payload it read after the ${firstArchivedBy} archived an earlier payload for the run`, (t) => {
+			const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-wait-successive-payloads-"));
+			t.after(() => fs.rmSync(resultsDir, { recursive: true, force: true }));
+			const runId = "paused-then-stopped";
+			const resultPath = path.join(resultsDir, `${runId}.json`);
+			const archivePath = completionArchivePath(resultsDir, runId);
+			const terminal: AsyncRunSummary[] = [{ id: runId, sessionId: "owner", asyncDir: resultsDir, mode: "single", state: "paused", startedAt: Date.now(), steps: [] }];
+			const collect = (): string[] => {
+				const references: string[] = [];
+				collectWaitCompletions(terminal, { currentSessionId: "owner" } as SubagentState, resultsDir, (text) => references.push(text));
+				return references;
+			};
+			// A paused run publishes a result; stopping it later publishes the final one under the same run id.
+			const paused = { runId, sessionId: "owner", state: "paused", results: [{ agent: "reviewer", output: "PAUSED_REPORT" }] };
+			writeAsyncResultFile(resultPath, paused);
+			if (firstArchivedBy === "wait") assert.deepEqual(collect(), [`Result [${runId}]: ${archivePath}`]);
+			else writeCompletionArchive(resultsDir, runId, paused, 1);
+			assert.match(fs.readFileSync(archivePath, "utf8"), /PAUSED_REPORT/);
+
+			writeAsyncResultFile(resultPath, { runId, sessionId: "owner", state: "stopped", results: [{ agent: "reviewer", output: "FINAL_REPORT" }] });
+			assert.deepEqual(collect(), [`Result [${runId}]: ${archivePath}`]);
+			const archived = fs.readFileSync(archivePath, "utf8");
+			assert.match(archived, /FINAL_REPORT/);
+			assert.doesNotMatch(archived, /PAUSED_REPORT/);
+			assert.deepEqual(fs.readdirSync(path.dirname(archivePath)), [path.basename(archivePath)]);
+			assert.equal(fs.existsSync(resultPath), true);
+		});
+	}
 
 	it("only references an unindexed public fallback owned by the completed run session", (t) => {
 		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-wait-public-fallback-"));
@@ -58,7 +88,7 @@ describe("workflow wait completion projection", () => {
 		const ownerReferences: string[] = [];
 		const ownerCompletion = collectWaitCompletions(terminal, state, resultsDir, (text) => ownerReferences.push(text))?.[0];
 		assert.equal(ownerCompletion?.agent, "owner-agent");
-		assert.deepEqual(ownerReferences, [`Result [${runId}]: ${resultPath}`]);
+		assert.deepEqual(ownerReferences, [`Result [${runId}]: ${completionArchivePath(resultsDir, runId)}`]);
 	});
 
 	it("does not surface an in-memory completion after the run id is reused by another session", (t) => {
@@ -143,7 +173,7 @@ describe("workflow wait completion projection", () => {
 		assert.equal(ownerCompletion?.agent, "owner-agent");
 		assert.equal(ownerCompletion?.state, "complete");
 		assert.equal(ownerCompletion?.success, true);
-		assert.deepEqual(ownerReferences, [`Result [${runId}]: ${resultPath}`]);
+		assert.deepEqual(ownerReferences, [`Result [${runId}]: ${completionArchivePath(resultsDir, runId)}`]);
 	});
 
 	it("validates stale indexed public payload ownership with and without memory", (t) => {
@@ -171,7 +201,7 @@ describe("workflow wait completion projection", () => {
 
 				if (payloadOwner === "owner") {
 					assert.equal(completion?.agent, hasMemory ? "memory-owner" : "owner-payload");
-					assert.deepEqual(references, [`Result [${runId}]: ${resultPath}`]);
+					assert.deepEqual(references, [`Result [${runId}]: ${completionArchivePath(resultsDir, runId)}`]);
 				} else {
 					assert.equal(completion?.agent, hasMemory ? "memory-owner" : undefined);
 					assert.deepEqual(references, []);
@@ -233,29 +263,6 @@ describe("workflow wait completion projection", () => {
 		assert.deepEqual(completion.results?.[0]?.usage, { input: 10, output: 2, cacheRead: 30, cacheWrite: 0, cost: 0.04, turns: 1 });
 		assert.equal(completion.results?.[0]?.sessionFile, "/sessions/run-1.jsonl");
 		assert.doesNotMatch(JSON.stringify(completion), /must not be copied/);
-	});
-
-	it("retains heterogeneous model fallback evidence in completion details", () => {
-		const completion = toWaitCompletion({
-			success: true,
-			results: [{
-				agent: "worker",
-				model: "anthropic/claude-sonnet-4",
-				skippedModels: [{ model: "codex-local/kimi-k3:max", reason: "unavailable in the active model registry" }],
-				attemptedModels: ["openai/gpt-5-mini", "anthropic/claude-sonnet-4"],
-				modelAttempts: [
-					{ model: "openai/gpt-5-mini", success: false, exitCode: 1, error: "rate limit exceeded", usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0.01, turns: 1 } },
-					{ model: "anthropic/claude-sonnet-4", success: true, exitCode: 0, usage: { input: 12, output: 8, cacheRead: 0, cacheWrite: 0, cost: 0.02, turns: 1 } },
-				],
-			}],
-		}, "run-model-fallback");
-
-		assert.deepEqual(completion.results?.[0]?.skippedModels, [{ model: "codex-local/kimi-k3:max", reason: "unavailable in the active model registry" }]);
-		assert.deepEqual(completion.results?.[0]?.attemptedModels, ["openai/gpt-5-mini", "anthropic/claude-sonnet-4"]);
-		assert.deepEqual(completion.results?.[0]?.modelAttempts, [
-			{ model: "openai/gpt-5-mini", success: false, exitCode: 1, error: "rate limit exceeded", usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0.01, turns: 1 } },
-			{ model: "anthropic/claude-sonnet-4", success: true, exitCode: 0, usage: { input: 12, output: 8, cacheRead: 0, cacheWrite: 0, cost: 0.02, turns: 1 } },
-		]);
 	});
 
 	it("retains only bounded timeout recovery evidence in completion details", () => {

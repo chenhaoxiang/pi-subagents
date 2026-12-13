@@ -1,14 +1,3 @@
----
-doc_type: reference
-project: workspace
-status: active
-truth_mode: maintained
-created: 2026-08-06
-verified: 2026-11-09
-verified_by: manual
-verification_scope: Parent-scoped shutdown and durable wait ownership/record cutover; unrelated API sections not revalidated
----
-
 # Extension and integration APIs
 
 Public seams for other Pi extensions and host integrations: the in-process RPC, the structured delegation API, launch preflight, capability ceilings, the background-work provider contract, and the Herdr integration.
@@ -88,7 +77,7 @@ export default function (pi: ExtensionAPI) {
 }
 ```
 
-Invoke through the public `subagent` tool (use `async: false` for foreground):
+Invoke it by name through RPC `spawn` (see [In-process event-bus RPC](#in-process-event-bus-rpc)), which takes the same `workflow` and `args`:
 
 ```json
 {
@@ -163,9 +152,9 @@ A host that shows background subagent activity (an editor panel, a footer, a sta
 
 `subagent:jobs-changed` carries only `{ version: 1 }`. It fires whenever the parent's background job view changes: a run starts, moves to another step (no other event reports a chain or parallel run's step changes), reports new activity (a tool, a turn, tokens, or output), finishes, or is cleared from the widget. While a child streams output this can be about once per second per run. Starts and finishes fire right away; step and activity changes fire when the parent next reads the run's status file, which on macOS is a check every 5 seconds. It fires only in sessions with a UI, which covers interactive and RPC mode; print mode (`pi -p`) and SDK embeddings without a UI do not get it. It fires even when the async widget is turned off.
 
-Foreground children are not background jobs. Their progress arrives as updates to the parent's `subagent` tool call (Pi's `tool_execution_update` events), with the `details.results[]` rows described above. Each `details.progress[]` row names the child's `sessionFile` from launch when the child has one, so a host can follow the child's transcript while it runs instead of waiting for the final result; the file may appear only once the child writes its first entry.
+Foreground children are not background jobs. Their progress arrives as updates to the parent's `subagent` or `subagent_workflow` tool call (Pi's `tool_execution_update` events), with the `details.results[]` rows described above. Each `details.progress[]` row names the child's `sessionFile` from launch when the child has one, so a host can follow the child's transcript while it runs instead of waiting for the final result; the file may appear only once the child writes its first entry.
 
-To rebuild what ran in a session after a reload, read the records the session file already holds: the `subagent` tool result's `details.results[]` for foreground runs and the `subagent-notify` message's `details.runs[]` for background runs (see [Host session lifetime and completion wakes](#host-session-lifetime-and-completion-wakes)). The `cost` method returns per-child rows built from the same records.
+To rebuild what ran in a session after a reload, read the records the session file already holds: the `subagent` and `subagent_workflow` tool results' `details.results[]` for foreground runs and the `subagent-notify` message's `details.runs[]` for background runs (see [Host session lifetime and completion wakes](#host-session-lifetime-and-completion-wakes)). The `cost` method returns per-child rows built from the same records.
 
 ### Direct async launch correlation
 
@@ -308,13 +297,14 @@ Preflight covers ordinary single-agent launch resolution:
 - Model scope allow lists accept the reserved tokens `inherit` and `scoped`; `scoped` expands to the caller-supplied `scopedModelIds` snapshot, degrading to `inherit` when it is omitted. Callers whose `modelScope.allow` uses `scoped` must pass `scopedModelIds` (the session's `/scoped-models` snapshot) alongside `parentModel`, otherwise preflight resolves it as `inherit` and may reject models the actual launch allows.
 - Pass `projectTrusted: ctx.isProjectTrusted()` to match a session that declined project trust. With `false`, project agents and project subagent settings are ignored and an explicit `agentScope: "project"` returns `restricted_agent`. It defaults to `true`.
 - The resolved Intercom bridge state (`intercomBridge.mode` and `intercomBridge.active`). An active bridge appends the bridge instruction to the child prompt and adds `contact_supervisor` to a declared tool list, exactly as execution does.
+- For an agent whose `tools` lists `subagent`, `effectiveAllowlist` and `requiredChildTools` list the nine subagent tools (eight with workflow scripts disabled) instead of `subagent`.
 - Artifact/session paths, async lifecycle/status/result/event/process-terminal paths, package/lifecycle versions, capability-ceiling audit data, and stable digests.
 
 `launchContractDigest` is the canonical digest of the caller task, effective system prompt (including an active bridge instruction), model candidates, effective tools/extensions/MCP (including inherited capability ceilings and the bridge tool), output binding, and structured-output schema that ordinary foreground and async execution report in results/status/events and metadata. Preflight and each execution path that reports the digest assemble it through one shared binding, so equal inputs produce equal digests.
 
 Bridge inputs:
 
-- `intercomBridge` replaces the global `intercomBridge` config for this launch, with the same semantics as the `subagent` tool and delegation overrides. Pass the same value to the launch you compare against. Preflight reads the global config from disk on each call while the running extension keeps the config it loaded at startup, so pass the override when the digest must not depend on that file.
+- `intercomBridge` replaces the global `intercomBridge` config for this launch, with the same semantics as a launch's and delegation overrides. Pass the same value to the launch you compare against. Preflight reads the global config from disk on each call while the running extension keeps the config it loaded at startup, so pass the override when the digest must not depend on that file.
 - The default bridge instruction never names the parent session, so most hosts need no further input. When the configured `instructionFile` interpolates `{orchestratorTarget}`, preflight reports a `host_required` diagnostic unless the host supplies a non-empty `orchestratorTarget`; the executor derives that target with `resolveIntercomSessionTarget` from `pi-subagents/intercom-bridge`, given the parent session name and id.
 
 Boundaries:
@@ -432,7 +422,7 @@ Bounds:
 
 Constraints:
 
-- Delegation requires an active extension context. Emit requests from a supported event callback or queued application step, not by recursively invoking the `subagent` tool inside another tool's `tool_call` hook.
+- Delegation requires an active extension context. Emit requests from a supported event callback or queued application step, not by recursively invoking a subagent tool inside another tool's `tool_call` hook.
 - The caller selects a configured agent, but agent discovery and effective tools remain package-owned. A request cannot grant arbitrary tools, and tool restrictions are not an operating-system sandbox.
 - The detached RPC remains async-only; this API is foreground-only.
 
@@ -465,7 +455,7 @@ Semantics:
 - Active registrations intersect their `allowedTools` and `allowedAgents` sets and OR `denyExtensions`.
 - An explicit empty list means no caller-facing tools or launchable agents for that field; an omitted list does not restrict names.
 - `allowedAgents` entries are canonical agent names and are case-sensitive.
-- Launching a non-allowlisted agent fails before spawn, and `{ action: "list" }` keeps restricted agents visible in a separate non-executable section instead of silently hiding them.
+- Launching a non-allowlisted agent fails before spawn, and `subagent_agents` keeps restricted agents visible in a separate non-executable section instead of silently hiding them.
 - The resolved snapshot is propagated monotonically to nested and async children and is retained for recovery.
 - `structured_output` may remain as a package-owned internal protocol tool when an output schema requires it; it is not a caller capability.
 - A denied lazy-skill `read` requirement fails before spawn rather than widening the ceiling.
@@ -476,7 +466,7 @@ Schedules created while a ceiling is active are rejected until durable schedule 
 
 ## Background-work provider API
 
-Other Pi extensions can make their current-session jobs visible to `bg_wait` through the process-local provider contract:
+Other Pi extensions can make their current-session jobs visible to `subagent_wait` through the process-local provider contract:
 
 ```ts
 import { registerBackgroundWorkProvider } from "pi-subagents/background-work";
@@ -493,22 +483,20 @@ const dispose = registerBackgroundWorkProvider({
 
 Semantics:
 
-- Each item needs a stable provider-local ID and the session that owns it, as either `ctx.sessionManager.getSessionId()` or the session file path (`ctx.sessionManager.getSessionFile()`); both are accepted. `bg_wait` captures those identities rather than a count, so one job finishing while another starts still satisfies first-completion waits without losing the replacement.
+- Each item needs a stable provider-local ID and the session that owns it, as either `ctx.sessionManager.getSessionId()` or the session file path (`ctx.sessionManager.getSessionFile()`); both are accepted. A wait captures those identities rather than a count, so one job finishing while another starts still satisfies first-completion waits without losing the replacement.
 - `listActiveWork` receives an optional `{ sessionId, sessionIds, nowMs }` context during snapshots, and `reconcile` receives the same fields. `sessionIds` holds every form of the current session (its file path when it has one, and its session id); `sessionId` is the first of them. Providers can use them to avoid scanning unrelated work; existing zero-argument `() => items` providers continue to work, and returned items are still validated and filtered to the current session. Each provider is called once per snapshot.
 - It filters snapshots to the active session, fails closed if a provider disappears while its work is tracked, and surfaces malformed snapshots or provider errors with provider context.
 - Wake channels only shorten polling; validated snapshots remain authoritative.
 - Providers share a registry through `Symbol.for("pi-subagents.background-work.v1")`, allowing independently loaded extension modules to meet in one Pi process.
 - Registration is reload-safe: a new provider with the same name replaces the old callback, and the old disposer cannot remove the replacement. Call the disposer during extension shutdown when possible.
 
-Children do not gain provider tools or extensions automatically. Add `bg_wait` to the child agent's `tools` allowlist and load each provider through `extensions` or `subagentOnlyExtensions`. The parent's effective `waitTool` setting reaches every child through its typed runtime config; `PI_SUBAGENT_WAIT_TOOL_ENABLED` keeps precedence in the parent.
+Children do not gain provider tools or extensions automatically. A child waits with its own `subagent_wait`; load each provider through `extensions` or `subagentOnlyExtensions`.
 
 Local foreground children never load the parent's ambient extensions: they share the parent's process, and loading them would start a second copy of every ambient extension, including this one, inside it. They do inherit the providers the parent's extensions registered, so a provider extension's models resolve in a local foreground child. Pane-native remote foreground children instead use the remote machine's provider discovery and configuration. Agents that need MCP tools (`mcpDirectTools`, or MCP tools from an ambient adapter such as pi-mcp-adapter) must run as background children (`async: true`), which load the ambient extensions inside the detached runner process unless the agent sets `extensions` or the capability ceiling denies extensions.
 
 The runner hosts many child sessions in one process and keeps working after each one ends: a background child's extensions see `session_shutdown` with reason `"quit"` in print mode, but the process does not exit with it. An extension that acts on process exit at that point (for example by force-exiting a headless run) should first check `process.env.PI_SUBAGENT_RUNNER_PID === String(process.pid)`, which is true only inside the runner. `PI_SUBAGENT_CHILD=1` cannot make that distinction: processes spawned from a child, such as a headless `pi` started by its bash tool, inherit both variables but have their own pid.
 
 A local foreground child ends the same way, but it runs inside the parent Pi process, which is not a runner and sets no marker. An extension configured into a foreground child (through the agent's `extensions` or `subagentOnlyExtensions`) must not act on process exit at `session_shutdown`.
-
-In a multi-session host, pi-subagents scopes `session_shutdown` to attached children launched by that parent's exact session file, captured before its runtime cleanup clears the file. An absent file is an explicit file-less scope, not permission to dispose every parent's children. The injectable child factory's `disposeForParent(parentSessionFile)` preserves this scope through local sessions, MCP startup waits and placement wrappers; whole-process `dispose()` remains separate for runner exit. Detached children are excluded from both factory disposal scopes, including remote bridge wrappers; their own terminal disposal releases the factory reference. Existing runtime-owned control cleanup is unchanged. This does not guarantee survival of runtime replacement or an actual host-process exit, or authorize replaying an interrupted run.
 
 ## External job provider bridge
 
@@ -529,22 +517,22 @@ const dispose = registerExternalJobProvider({
 
 The provider returns handles with `providerJobId`, `state`, optional `handleUrl`/`conversationUrl`, optional `failureCode`/`failureMessage`, and optional `blockingJobId` for capacity conflicts. `result` can also return `output` and/or `artifactPath`.
 
-`followUp(input)` is optional. When it is present, a completed external-job run can be continued with `subagent({ action: "resume", id: "<run>", message: "..." })`. Pi sends the completed parent provider job id plus a stable `requestId` and `requestDigest`. The provider must continue that parent conversation or fail closed. It must not open a fresh thread when the parent conversation is missing.
+`followUp(input)` is optional. When it is present, a completed external-job run can be continued with `subagent_resume({ id: "<run>", message: "..." })`. Pi sends the completed parent provider job id plus a stable `requestId` and `requestDigest`. The provider must continue that parent conversation or fail closed. It must not open a fresh thread when the parent conversation is missing.
 
 The async runner process does not import provider internals. It writes operation requests into its async run directory. The Pi process of the session that launched the run services those requests against the registered provider and writes operation responses. A child session services the external-job runs it launches. Register the provider in that child too, for example through the child agent's `extensions`. If the provider is not registered, the bridge fails closed with an actionable error. If a run is recovered after provider job metadata exists, the runner calls `reattach` and `result`; it does not call `start` or `follow-up` again.
 
 ## Inspect integration
 
-Inspect is the portable command and action surface for an existing async run. The public actions are:
+Inspect is the portable command and action surface for an existing async run. The model reaches it through `subagent_inspector`, which it finds with tool search:
 
 ```ts
-subagent({ action: "inspector.command", id: "<run-id>", options: { index: 0 } })
-subagent({ action: "inspector.open", id: "<run-id>", options: { index: 0, focus: true } })
-subagent({ action: "inspector.status", id: "<run-id>", options: { index: 0 } })
-subagent({ action: "inspector.close", id: "<run-id>", options: { index: 0 } })
+subagent_inspector({ op: "command", id: "<run-id>", index: 0 })
+subagent_inspector({ op: "open", id: "<run-id>", index: 0, focus: true })
+subagent_inspector({ op: "status", id: "<run-id>", index: 0 })
+subagent_inspector({ op: "close", id: "<run-id>", index: 0 })
 ```
 
-`inspector.command` returns a standalone runner command without contacting a host or writing a binding. `inspector.open` selects an available built-in or externally registered inspector plugin. `status` and `close` select the plugin that owns the run binding and report clearly when that plugin does not support the requested lifecycle action. Without an available plugin, `open` fails closed with an actionable message; ordinary launches remain headless. Closing an inspector never stops the run.
+`command` returns a standalone runner command without contacting a host or writing a binding. `open` selects an available built-in or externally registered inspector plugin. `status` and `close` select the plugin that owns the run binding and report clearly when that plugin does not support the requested lifecycle action. Without an available plugin, `open` fails closed with an actionable message; ordinary launches remain headless. Closing an inspector never stops the run.
 
 ### Register an external inspector
 
@@ -640,9 +628,9 @@ rows = [
 For substantial work in another codebase, Herdr 0.7.5+ can open a project-owned Pi pane rooted in that repository:
 
 ```ts
-subagent({ action: "project.open", cwd: "/path/to/repo", message: "Own the auth refresh mission for this project." })
-subagent({ action: "project.status", cwd: "/path/to/repo" })
-subagent({ action: "project.close", cwd: "/path/to/repo" })
+subagent_project({ op: "open", cwd: "/path/to/repo", message: "Own the auth refresh mission for this project." })
+subagent_project({ op: "status", cwd: "/path/to/repo" })
+subagent_project({ op: "close", cwd: "/path/to/repo" })
 ```
 
 A project pane runs its own Pi session in the target directory, so subagents launched from that pane use that project's config, agents, skills, files, git state, and missions. The parent session keeps coordination authority, but it does not own or control the subagents inside the peer pane. Existing headless runs are not moved into the pane. Pane bindings live under `<projectRoot>/.pi/subagents/project-panes/herdr.json` and are only a local pointer to the Herdr pane.
@@ -674,9 +662,7 @@ The API returns discriminated structured results with canonical project root, bi
 
 A host that embeds this extension owns whether completion wakes can be delivered at all.
 
-Ordinary async and foreground completion wakes use `registerSubagentNotify` and `sendCompletion`. They listen for completion events and deliver through `pi.sendMessage(..., { triggerTurn })`. When the parent is idle, every pi-subagents notice that should start a turn (completions, supervisor asks, control and steering notices, wait subscriptions) starts the run itself with `triggerTurn: true`; Pi runs `before_agent_start` for that run, so extension-set system prompt sections stay in it. Each such notice ends with what the parent should do (for completions, `Parent action: ...`), and no separate user message is sent. If another extension's wake (pi-intercom's, through the shared `Symbol.for("pi.idle-wake.v1")` reservation) is already starting the run, the notice is appended without a turn and that run picks it up. A busy parent still gets the notice as a steering message. After the user aborts a parent run in a host with a UI, these notices are only appended, with no turn, until the next parent run starts. Session shutdown stops the result watcher and disposes this completion notifier. `createWaitSubscriptionManager` is separate: it is the explicit non-blocking `bg_wait` subscription path for work without native notification, not the ordinary completion wake path.
-
-Explicit durable waits use process-owned record v2, proven-dead-only takeover and an exclusive-removal wake. Legacy v1 records are not migrated or consumed by supporting readers. See [waitTool ownership and rollback boundaries](configuration.md#waittool); this never authorizes replaying the underlying task.
+Ordinary async and foreground completion wakes use `registerSubagentNotify` and `sendCompletion`. They listen for completion events and deliver through `pi.sendMessage(..., { triggerTurn })`. When the parent is idle, every pi-subagents notice that should start a turn (completions, supervisor asks, control and steering notices, wait subscriptions) starts the run itself with `triggerTurn: true`; Pi runs `before_agent_start` for that run, so extension-set system prompt sections stay in it. Each such notice ends with what the parent should do (for completions, `Parent action: ...`), and no separate user message is sent. If another extension's wake (pi-intercom's, through the shared `Symbol.for("pi.idle-wake.v1")` reservation) is already starting the run, the notice is appended without a turn and that run picks it up. A busy parent still gets the notice as a steering message. After the user aborts a parent run in a host with a UI, these notices are only appended, with no turn, until the next parent run starts. Session shutdown stops the result watcher and disposes this completion notifier. `createWaitSubscriptionManager` is separate: it is the explicit non-blocking `subagent_wait({ id, nonBlocking: true })` subscription path for work without native notification, not the ordinary completion wake path.
 
 Each completion notice is a custom message with `customType: "subagent-notify"`. Its `content` is the text the model reads. Pi does not send `details` to the model, so hosts can use it to match a notice to its runs by id without parsing the text. `details.runs` has one entry per finished run, in the order of the notice. A grouped notice has several entries. Each entry has `agent` and `status` (`completed`, `failed`, `paused` or `stopped`). When known, an entry also has these fields:
 
@@ -688,7 +674,7 @@ Each completion notice is a custom message with `customType: "subagent-notify"`.
 
 Entries can also carry other values the notice text is built from, such as `scheduleOrigin` and `watchdogBlockers`. The output previews are only in `content`.
 
-Async children are not stopped by session shutdown alone. If the host process remains alive, the run can keep going and finish without its disposed session receiving a notification. Host-process exit is a different boundary: on POSIX the native runner is detached and can outlive the parent; on Windows the current hidden-console policy uses `detached: false, windowsHide: true`, so the runner may terminate with its parent. Inspect the retained status/result/error rather than assuming that work survived.
+Detached children do not stop when the session does. They are the host process's children, not the session's, so the run keeps going, completes, and notifies nobody. What is lost is the notification, not the work.
 
 This matters because "is the parent busy?" is the wrong idle signal. A parent that launches a detached run and hands control back — which is what the async launch output tells it to do — is not prompting, streaming, compacting, or running a shell command. A host that reaps sessions on those signals alone will dispose exactly the session that was waiting to be woken.
 
@@ -703,30 +689,6 @@ If your host reclaims idle sessions, keep a session alive while it still has liv
 - Match `sessionId` in `status.json` against both forms. It is resolved as `getSessionFile() ?? getSessionId()`, so it is normally the parent's session *file path*, but a session that is not persisted records a bare session id instead.
 
 The symptom when this is missed is quiet and easy to misattribute: subagents appear never to report back, which looks like a fault in this extension rather than in the host that disposed the listener.
-
-### Recover a single async result from a fresh session
-
-For an already-launched top-level native single async child, **recover the original result, not another execution**. In a fresh parent with a different session header, the existing ordinary action is:
-
-```ts
-subagent({ action: "status", id: "<original-run-id>" })
-```
-
-Exact-id status resolves retained async artifacts across sessions. It reports the original logical state, acceptance status, process-terminal evidence, and `Result:` / `Output:` paths when available. Read those original files with the host's ordinary file reader; status is not an inline full-result fetch. If only the mission reference is known, use `mission.show` with `options: { missionId: "<original-mission-id>" }` from the original project/store, then inspect its linked run id. Mission refresh can update linked status, but does not change the run or mission owner, grant control, or constitute business acceptance. An explicitly requested mission whose successful child is still `review-required` remains `waiting`; a failed child remains failed.
-
-Do not confuse these lifetimes:
-
-- **Same-manager reload** preserves the session header and existing queued-wake ownership; it does not relaunch a direct single child.
-- **Reopening the original session file in another process** preserves its header/owner identity. Once the original completion-owner process is provably dead, the ordinary notifier can deliver the pending result to that original session. Notification delivery may retire the result envelope, but saved output and retained run artifacts remain subject to ordinary retention.
-- **A genuinely fresh session/header** does not inherit that completion wake or direct-child control. Untargeted status and `bg_wait` are session-scoped; a foreign `bg_wait({ id })` reporting no match does not prove the child never ran or finished. Exact-id status is the observation path. For an async run with retained status, foreign transcript view remains refused; a result-only fallback may return a bounded tail of the stored result output, not the private session transcript. Direct `resume` still requires ownership. No ownership, permission, acceptance or session lease transfer is needed to read the returned result references.
-
-Logical completion is separate from process-close proof. Session shutdown stops notification delivery, but a still-running host process can retain its runner-close observer. If the **host process exits before a surviving detached runner**, that observer is gone: the child can publish a complete/failed result while `process-terminal.json` remains `pending`. On Windows, the current non-detached runner may instead disappear before producing its result; existing status/reconcile can record a stale-run failure, not the child's intended output, while process-close evidence remains unproven. `reconcile` does not manufacture an observed close. Treat pending/unknown process evidence as unproven, and use `reconcile` for UNKNOWN liveness before considering further execution. Never infer OS cleanup, external-effect settlement, business approval, or permission to replay the task from a result file alone.
-
-This path lets the new responsible parent inspect the original evidence and continue already-authorized parent work without launching or resuming another child. It does not provide automatic cross-session takeover, fresh-session completion subscriptions, or cross-process terminal certification. Missing/expired artifacts are not proof of non-execution; preserve uncertainty rather than redispatching.
-
-`test/integration/parent-result-continuity.test.ts` exercises the registered public tools and extension lifecycle with real session headers and the repository's scripted child factory, without a provider. On POSIX it checks successful and failed late completion after parent-process exit; on Windows it runs negative cases for native attached-runner loss before either scripted result, with a correlated stale-run failure and no relaunch. All platforms keep the session-only shutdown positive case, fresh header, refused foreign controls, original-owner reopening/reload, and one child invocation. Live-run cases also exercise UNKNOWN liveness through the existing probe seam. A passing Windows negative case is not surviving-parent capability or external-effect settlement. The fixture does not run a parent model turn.
-
-The Windows distinction follows the existing hidden-console launch policy introduced by #1711, not a test override. In the CI host's [Node 24.22.2 libuv source](https://github.com/nodejs/node/blob/v24.22.2/deps/uv/src/win/process.c), non-detached children are assigned to a parent-held job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Changing that production process strategy is outside this read/recovery contract. Preserve partial evidence and do not blindly replay the task when the runner is lost.
 
 ## Component screens over RPC
 

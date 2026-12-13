@@ -4,7 +4,6 @@ import {
 	formatSubagentModelVerificationError,
 	fuzzyResolveModel,
 	isContextOverflow,
-	knownModelProviders,
 	normalizeModelSegment,
 	normalizeParentModel,
 	resolveEffectiveSubagentModel,
@@ -93,20 +92,6 @@ describe("single model resolution", () => {
 		}
 		assert.equal(resolveSubagentModelOverride("openrouter/anthropic/claude-opus-4.8", parent, registry, undefined, { source: "explicit", knownProviders }), "openrouter/anthropic/claude-opus-4.8");
 		assert.equal(resolveModelCandidate("org/model-v1", models, undefined, () => ["openai", "anthropic", "huggingface"]), "huggingface/org/model-v1");
-	});
-
-	it("reads the full catalog lazily once without changing available provider resolution", () => {
-		let reads = 0;
-		const knownProviders = knownModelProviders({ getAll: () => { reads++; return [{ provider: "vendor" }, { provider: "vendor" }, { provider: "router" }]; } });
-		const available = [
-			{ provider: "router", id: "vendor/model", fullId: "router/vendor/model" },
-		];
-		assert.equal(reads, 0);
-		assert.equal(resolveModelSelection("router/vendor/model", available, undefined, { knownProviders }).model, "router/vendor/model");
-		assert.equal(reads, 0, "an available provider needs no full-catalog read");
-		assert.throws(() => resolveModelSelection("vendor/model", available, undefined, { knownProviders }), /Unknown subagent model/);
-		assert.throws(() => resolveModelSelection("vendor/model:high", available, undefined, { knownProviders }), /Unknown subagent model/);
-		assert.equal(reads, 1, "the same launch helper reuses its read-only provider snapshot");
 	});
 
 	it("resolves ids that already carry their provider prefix within that provider", () => {

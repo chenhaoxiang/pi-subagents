@@ -390,6 +390,8 @@ async function runSingleAttempt(
 		orcaProgressTab?: OrcaProgressTab;
 		verifyModel: boolean;
 		providerDiagnostics?: SingleResult["providerDiagnostics"];
+		/** A retry that resumes the child's session from the failed attempt. */
+		retryOfOwnSession?: boolean;
 	},
 ): Promise<SingleResult> {
 	const effectiveThinking = options.thinkingOverride ?? agent.thinking;
@@ -425,6 +427,7 @@ async function runSingleAttempt(
 		sessionEnabled: shared.sessionEnabled,
 		sessionDir: options.sessionDir,
 		sessionFile: options.sessionFile,
+		...(shared.retryOfOwnSession ? { restoresOwnSession: true } : {}),
 		model: modelArg,
 		systemPromptMode: agent.systemPromptMode,
 		inheritProjectContext: agent.inheritProjectContext,
@@ -462,8 +465,6 @@ async function runSingleAttempt(
 		childWatchdog,
 		// registerChildWatchdog returns before reading the sink when no watchdog exists.
 		watchdogStatus: childWatchdog ? (event) => onWatchdogStatus?.(event) : undefined,
-		waitToolEnabled: options.waitToolEnabled,
-		waitToolDefaultTimeoutMs: options.waitToolDefaultTimeoutMs,
 		capabilityCeiling: options.capabilityCeiling,
 		thinkingCeiling: options.thinkingCeiling,
 		maxSubagentDepth: options.maxSubagentDepth,
@@ -939,7 +940,7 @@ async function runSingleAttempt(
 		const mutatingFailures = createMutatingFailureState();
 		const mutatingFailureWindowMs = 5 * 60_000;
 		const currentToolDurationMs = (now: number) => progress.currentToolStartedAt ? Math.max(0, now - progress.currentToolStartedAt) : undefined;
-		const emitNeedsAttention = (now: number, input: { message?: string; reason?: ControlEvent["reason"]; recentFailureSummary?: string; currentTool?: string; toolCallId?: string; hasCommandController?: boolean; currentPath?: string; currentToolDurationMs?: number } = {}): boolean => {
+		const emitNeedsAttention = (now: number, input: { message?: string; reason?: ControlEvent["reason"]; recentFailureSummary?: string; currentTool?: string; toolCallId?: string; hasCommandController?: boolean; currentPath?: string; currentToolArgs?: string; currentToolDurationMs?: number } = {}): boolean => {
 			if (!controlConfig.enabled) return false;
 			const previous = progress.activityState;
 			progress.activityState = "needs_attention";
@@ -962,6 +963,7 @@ async function runSingleAttempt(
 				hasCommandController: input.hasCommandController,
 				currentToolDurationMs: input.currentToolDurationMs ?? currentToolDurationMs(now),
 				currentPath: input.currentPath ?? progress.currentPath,
+				currentToolArgs: input.currentToolArgs,
 				recentFailureSummary: input.recentFailureSummary,
 				taskPreview: task,
 			});
@@ -1029,6 +1031,7 @@ async function runSingleAttempt(
 					toolCallId,
 					hasCommandController,
 					currentPath: toolAttentionTarget.path,
+					currentToolArgs: toolAttentionTarget.args,
 					currentToolDurationMs: durationMs,
 				});
 			}
@@ -1549,9 +1552,12 @@ async function runSingleAttempt(
 						abortChild();
 					},
 				});
+				if (startup.signal.aborted) {
+					settle(undefined);
+					return;
+				}
 				messageBaseline = created.messages.length;
-				// A runtime replacement can stop a child that detached while it was still being created.
-				if (!hostStopReason) await created.prompt(`Task: ${task}`);
+				await created.prompt(`Task: ${task}`);
 				// A structured child that finished normally without calling structured_output gets one more turn (#2997).
 				if (options.structuredOutput
 					&& !structuredOutputToolInvoked
@@ -1903,17 +1909,6 @@ async function runSyncCompletionInner(
 		agent.skillPath,
 		agent.filePath ? path.dirname(agent.filePath) : skillCwd,
 	);
-	if (skillNames.some((skill) => skill.trim() === "pi-subagents") && missingSkills.includes("pi-subagents")) {
-		return redactResultPrompt(withRunContext({
-			index: options.index ?? 0,
-			agent: agentName,
-			task,
-			exitCode: 1,
-			messages: [],
-			usage: emptyUsage(),
-			error: "Skills not found: pi-subagents",
-		}, options.context));
-	}
 	const systemPrompt = buildEffectiveSystemPrompt({ agent, resolvedSkills, cwd: skillCwd });
 
 	const modelOrigin = options.modelOrigin ?? (options.modelOverrideFromParent ? "inherited" : "configured");
@@ -2088,11 +2083,11 @@ async function runSyncCompletionInner(
 				orcaProgressTab,
 				verifyModel: Boolean(candidate) && !(options.modelOverrideFromParent && modelIndex === 0),
 				providerDiagnostics: lastResult?.providerDiagnostics,
+				retryOfOwnSession: attemptIndex > 0,
 			});
 			lastResult = attemptResult;
 			const recoveryState = attemptRecoveryState.get(attemptResult);
 			const remainingMs = recoveryState?.remainingTimeoutMs;
-
 			if (remainingMs !== undefined) attemptOptions.deadlineAt = Date.now() + remainingMs;
 			const model = attemptResult.model ?? candidate ?? "default";
 			if (!attemptedModels.includes(model)) attemptedModels.push(model);

@@ -12,11 +12,11 @@
 
 <https://github.com/chenhaoxiang/pi-subagents>
 
-源码候选 `0.91.0-fork.1` 集成社区 0.91 兼容修复，同时保留我方 fork 的异构模型 fallback、idle timeout、runner/宿主兼容、UNKNOWN 对账和 fail-closed 恢复语义；并保留 0.89.0-fork.4 的 Herdr/原生放置传输归属修复。源码同步不会迁移现有会话、等待记录或任务状态。
+源码候选 `0.91.0-fork.2` 完整合入社区 `main` 至 `5781b594`（含 0.91 九个独立类型化工具 `subagent` / `subagent_agents` / `subagent_status` / `subagent_steer` / `subagent_resume` / `subagent_stop` / `subagent_wait` / `subagent_reply` / `subagent_workflow`、codemode 精简声明、远程 Herdr Core 放置、pane 恢复与大量 resume/widget 修复），同时保留我方 fork 的异构模型 fallback、基于活动的 `idleTimeoutMs`、runner/Pi 1.x 兼容、UNKNOWN 对账、MCP 就绪探测加固与保留 fork-copy 不自动清理等边界。源码同步不会迁移现有会话、等待记录或任务状态。
 
 ## 发布版本与分支约定
 
-候选通过独立审查、CI 和固定 Release 发布前，仍使用已发布的 **0.89.0-fork.4** 作为安装和回退基线。
+上一版已发布的 **0.91.0-fork.1** 保留作为安装与回退基线。
 
 - `main`：我们的维护、整合与发布主线，保留 fork 修复。
 - `upstream-main`：仅镜像社区 `main`，不加入 fork 提交，也不作为安装来源。
@@ -25,7 +25,7 @@
 安装现有固定发布版本（不是尚未发布的源码候选）：
 
 ```bash
-pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.1
+pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.2
 ```
 
 [GitHub Releases](https://github.com/chenhaoxiang/pi-subagents/releases) 提供可安装的包、来源清单和 `SHA256SUMS` 校验文件；这不是向上游作者的 npm 命名空间发布。发布及制品安装流程见[维护说明](docs/releasing.md)。

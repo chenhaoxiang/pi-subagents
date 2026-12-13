@@ -106,7 +106,6 @@ describe("watchdog LSP diagnostics", () => {
 				fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/tls-malformed.js" "$@"\n`, { encoding: "utf-8", mode: 0o755 });
 			}
 
-			// This test checks malformed protocol handling, not a cold-start deadline.
 			const diagnostics = await collectWatchdogLspDiagnostics({
 				cwd: temp,
 				root: temp,
