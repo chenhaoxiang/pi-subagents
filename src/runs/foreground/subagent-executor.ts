@@ -2401,8 +2401,17 @@ async function resumeAsyncRun(input: {
 	if (recoveryDescriptor?.share === true && restoredShareDisabledBy !== undefined) {
 		return { content: [{ type: "text", text: `Cannot resume: run '${target.runId}' was launched with share enabled, which config ${restoredShareDisabledBy} now disables. Re-enable session sharing to resume it.` }], isError: true, details: { mode: "management", results: [] } };
 	}
-	const agentTimeoutMs = input.params.timeoutMs === undefined && input.params.maxRuntimeMs === undefined ? recoveryAgentConfig.defaultTimeoutMs : undefined;
-	const resumeTimeout = input.absoluteDeadlineAt !== undefined ? {} : resolveSingleAgentLaunchTimeout(agentTimeoutMs === undefined ? input.params : { ...input.params, timeoutMs: agentTimeoutMs }, true, resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs), input.ctx.hasUI === true, resolveConfigDefaultTimeoutMs(input.deps.config.idleTimeoutMs));
+	const hasExplicitResumeTimeout = input.params.timeoutMs !== undefined || input.params.maxRuntimeMs !== undefined || input.params.idleTimeoutMs !== undefined;
+	const resumeTimeoutParams = hasExplicitResumeTimeout
+		? input.params
+		: recoveryDescriptor?.idleTimeoutMs !== undefined
+			? { ...input.params, idleTimeoutMs: recoveryDescriptor.idleTimeoutMs }
+			: recoveryAgentConfig.defaultIdleTimeoutMs !== undefined
+				? { ...input.params, idleTimeoutMs: recoveryAgentConfig.defaultIdleTimeoutMs }
+				: recoveryAgentConfig.defaultTimeoutMs !== undefined
+					? { ...input.params, timeoutMs: recoveryAgentConfig.defaultTimeoutMs }
+					: input.params;
+	const resumeTimeout = input.absoluteDeadlineAt !== undefined ? {} : resolveSingleAgentLaunchTimeout(resumeTimeoutParams, true, resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs), input.ctx.hasUI === true, resolveConfigDefaultTimeoutMs(input.deps.config.idleTimeoutMs));
 	if (resumeTimeout.error) return { content: [{ type: "text", text: resumeTimeout.error }], isError: true, details: { mode: "management", results: [] } };
 	// A finished pane-placed child's pane may still be open, its Pi holding the transcript this resume restores; so may
 	// the pane of an earlier resume of it, recorded under that run. Close every open pane of this run or writing this
@@ -2566,7 +2575,7 @@ async function resumeAsyncRun(input: {
 		...(recoveryDescriptor?.skills ? { skills: [...recoveryDescriptor.skills] } : {}),
 		...(acceptance !== undefined ? { acceptance } : {}),
 		...(resumeTimeout.timeoutMs !== undefined ? { timeoutMs: resumeTimeout.timeoutMs } : {}),
-		...(recoveryDescriptor?.idleTimeoutMs !== undefined ? { idleTimeoutMs: recoveryDescriptor.idleTimeoutMs } : input.params.idleTimeoutMs !== undefined ? { idleTimeoutMs: input.params.idleTimeoutMs } : resumeTimeout.idleTimeoutMs !== undefined ? { idleTimeoutMs: resumeTimeout.idleTimeoutMs } : {}),
+		...(resumeTimeout.idleTimeoutMs !== undefined ? { idleTimeoutMs: resumeTimeout.idleTimeoutMs } : {}),
 		...(input.absoluteDeadlineAt !== undefined ? { absoluteDeadlineAt: input.absoluteDeadlineAt } : {}),
 		...(input.params.toolTimeoutMs !== undefined ? { toolTimeoutMs: input.params.toolTimeoutMs } : {}),
 		...(input.params.toolBudget !== undefined ? { toolBudget: input.params.toolBudget } : {}),
@@ -3233,22 +3242,18 @@ function applySingleAgentLaunchDefaults(params: SubagentParamsLike, agents: Agen
 	if ((params.chain?.length ?? 0) > 0 || (params.tasks?.length ?? 0) > 0 || !params.agent) return params;
 	const agent = agents.find((candidate) => candidate.name === params.agent);
 	if (!agent) return params;
-	if (agent.defaultIdleTimeoutMs !== undefined
-		&& params.idleTimeoutMs === undefined
-		&& params.timeoutMs === undefined
-		&& params.maxRuntimeMs === undefined) {
-		return { ...params, idleTimeoutMs: agent.defaultIdleTimeoutMs };
-	}
-	const parentTimeoutMs = params.timeoutMs === undefined && params.maxRuntimeMs === undefined && agent.defaultTimeoutMs === undefined && params.workflowParentDeadlineAt !== undefined
+	const hasExplicitTimeout = params.timeoutMs !== undefined || params.maxRuntimeMs !== undefined || params.idleTimeoutMs !== undefined;
+	const useDefaultIdleTimeout = !hasExplicitTimeout && agent.defaultIdleTimeoutMs !== undefined;
+	const useDefaultTimeout = !hasExplicitTimeout && !useDefaultIdleTimeout && agent.defaultTimeoutMs !== undefined;
+	const parentTimeoutMs = !hasExplicitTimeout && !useDefaultIdleTimeout && !useDefaultTimeout && params.workflowParentDeadlineAt !== undefined
 		? Math.max(1, params.workflowParentDeadlineAt - Date.now())
 		: undefined;
 	const outputSchema = params.outputSchema === false ? false : resolveEffectiveOutputSchema(agent, params.outputSchema);
 	return {
 		...params,
 		...(params.async === undefined && agent.defaultAsync !== undefined ? { async: agent.defaultAsync } : {}),
-		...(params.timeoutMs === undefined && params.maxRuntimeMs === undefined && agent.defaultTimeoutMs !== undefined
-			? { timeoutMs: agent.defaultTimeoutMs }
-			: {}),
+		...(useDefaultIdleTimeout ? { idleTimeoutMs: agent.defaultIdleTimeoutMs } : {}),
+		...(useDefaultTimeout ? { timeoutMs: agent.defaultTimeoutMs } : {}),
 		...(parentTimeoutMs !== undefined ? { timeoutMs: parentTimeoutMs } : {}),
 		...(params.acceptance === undefined && agent.defaultAcceptance !== undefined
 			? { acceptance: agent.defaultAcceptance }
@@ -7655,6 +7660,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				}
 			}
 			if (action === "reconcile") {
+				if (!preserveActiveSession) deps.state.currentSessionId = resolveCurrentSessionId(ctx.sessionManager);
 				return inspectSubagentStatus({ ...paramsWithResolvedCwd, action: "reconcile" }, omitUndefinedProperties({ state: deps.state, nested: nestedResolutionScopeForExecutor(deps), sessionRoots: trustedSessionRoots(ctx.sessionManager.getSessionFile() ?? null, deps), abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) }));
 			}
 			if (action === "status" || action === "debug.run") {

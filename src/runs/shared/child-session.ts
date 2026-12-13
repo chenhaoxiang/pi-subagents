@@ -345,32 +345,42 @@ function loadNativeMcpTransportFactory(): NativeMcpTransportFactory | undefined 
 
 function wrapNativeMcpTransport(transport: NativeMcpTransport): NativeMcpTransport {
 	let initializePending = false;
+	let initializeRequestId: string | number | undefined;
 	return new Proxy(transport, {
-		get(target, property, receiver) {
+		get(target, property) {
 			if (property === "send") {
 				return (message: unknown, options?: unknown) => {
-					if (isUnknownRecord(message) && message.method === "initialize") initializePending = true;
+					if (isUnknownRecord(message) && message.method === "initialize") {
+						initializePending = true;
+						initializeRequestId = typeof message.id === "string" || typeof message.id === "number" ? message.id : undefined;
+					}
 					return target.send(message, options);
 				};
 			}
 			if (property === "onMessage") {
 				return (listener: (message: unknown) => void) => target.onMessage((message) => {
-					if (initializePending && isUnknownRecord(message) && isUnknownRecord(message.error)) {
+					const matchesInit = initializePending && isUnknownRecord(message)
+						&& (initializeRequestId === undefined || message.id === initializeRequestId);
+					if (matchesInit && isUnknownRecord(message.error)) {
 						const code = message.error.code;
 						// The stateless MCP revision deliberately rejects initialize before
 						// asking for server/discover; preserve that fallback. Other errors
 						// are definitive startup failures and must wake readiness now.
 						if (typeof code === "number" && ![-32020, -32021, -32022].includes(code)) {
 							initializePending = false;
-							void target.close();
+							initializeRequestId = undefined;
+							void target.close().catch(() => {});
 							return;
 						}
 					}
-					if (initializePending && isUnknownRecord(message) && "result" in message) initializePending = false;
+					if (matchesInit && "result" in message) {
+						initializePending = false;
+						initializeRequestId = undefined;
+					}
 					listener(message);
 				});
 			}
-			const value = Reflect.get(target, property, receiver);
+			const value = Reflect.get(target, property, target);
 			return typeof value === "function" ? value.bind(target) : value;
 		},
 	}) as NativeMcpTransport;
@@ -391,6 +401,17 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 		const want = split(selector);
 		const have = split(tool.label);
 		return have.tool !== undefined && have.server === want.server && (want.tool === undefined || want.tool === have.tool);
+	};
+	const selectedServers = new Set(selections.map(({ selector }) => split(selector).server));
+	const isRelevantMcpStartupError = (message: string): boolean => {
+		if (message.startsWith("MCP failed to load:")) return true;
+		if (!message.startsWith("MCP servers need attention:")) return false;
+		const lines = message.split(/\r?\n/).slice(1).map((line) => line.trim()).filter(Boolean);
+		const namedServers = lines
+			.map((line) => /^([^:\s]+):/.exec(line)?.[1]?.replace(/-/g, "_"))
+			.filter((name): name is string => Boolean(name));
+		if (namedServers.length === 0) return true;
+		return namedServers.some((name) => name === "config" || selectedServers.has(name));
 	};
 	const nativeTransportFactory = loadNativeMcpTransportFactory();
 	const mcp = createMcpExtension(nativeTransportFactory ? { createTransport: (entry, cwd, authProvider) => wrapNativeMcpTransport(nativeTransportFactory(entry, cwd, authProvider)) } : undefined);
@@ -426,7 +447,7 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 									get(uiTarget, uiProp, uiReceiver) {
 										if (uiProp !== "notify") return Reflect.get(uiTarget, uiProp, uiReceiver);
 										return (message: string, type?: "info" | "warning" | "error") => {
-											if (typeof message === "string" && (message.startsWith("MCP servers need attention:") || message.startsWith("MCP failed to load:"))) startupError = message;
+											if (typeof message === "string" && isRelevantMcpStartupError(message)) startupError = message;
 											return typeof uiTarget.notify === "function" ? uiTarget.notify(message, type) : undefined;
 										};
 									},
@@ -472,24 +493,48 @@ function selectedBuiltinMcpExtension(pi: PiCodingAgentModule, selections: Readon
 			const error = loadError();
 			throw new Error(`Pi's built-in MCP readiness hook did not start in the child session${error ? `: ${error}` : "."}`);
 		}
+		const waitPromise = waitForTools(signal);
+		waitPromise.catch(() => {});
 		let polling = true;
 		let timer: NodeJS.Timeout | undefined;
+		let wakeSleep: (() => void) | undefined;
+		const onAbort = () => {
+			polling = false;
+			if (timer) {
+				clearTimeout(timer);
+				timer = undefined;
+			}
+			wakeSleep?.();
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
 		const watchLoadError = async (): Promise<void> => {
 			while (polling && !signal.aborted) {
 				if (startupError) throw new Error(`Selected built-in MCP tools did not register after MCP initialization failure: ${startupError}`);
 				const error = loadError();
 				if (error) throw new Error(`Pi's built-in MCP failed to initialize: ${error}`);
 				await new Promise<void>((resolve) => {
-					timer = setTimeout(resolve, 25);
+					wakeSleep = resolve;
+					timer = setTimeout(() => {
+						wakeSleep = undefined;
+						resolve();
+					}, 25);
 					timer.unref?.();
 				});
 			}
+			await waitPromise;
 		};
+		const watchPromise = watchLoadError();
+		watchPromise.catch(() => {});
 		try {
-			await Promise.race([waitForTools(signal), watchLoadError()]);
+			await Promise.race([waitPromise, watchPromise]);
 		} finally {
 			polling = false;
-			if (timer) clearTimeout(timer);
+			signal.removeEventListener("abort", onAbort);
+			if (timer) {
+				clearTimeout(timer);
+				timer = undefined;
+			}
+			wakeSleep?.();
 		}
 	} };
 }

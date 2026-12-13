@@ -621,7 +621,17 @@ export function reconcileAsyncRun(asyncDir: string, options: ReconcileAsyncRunOp
 		return { status: unknownStatus, repaired: false, resultPath, message: "Runner liveness is unknown; no replacement was launched. Reconcile the original run before resuming." };
 	}
 	if (liveness === "alive") {
-		if (now - lastUpdate <= staleAfterMs) return { status: effectiveStatus, repaired: false, resultPath };
+		if (now - lastUpdate <= staleAfterMs) {
+			if (effectiveStatus.recovery?.state === "unknown") {
+				const { recovery: _cleared, ...rest } = effectiveStatus;
+				const liveStatus: AsyncStatus = { ...rest, lastUpdate: effectiveStatus.lastUpdate };
+				if (status) {
+					try { writeAtomicJson(path.join(asyncDir, "status.json"), liveStatus); } catch { /* best-effort clear */ }
+				}
+				return { status: liveStatus, repaired: false, resultPath };
+			}
+			return { status: effectiveStatus, repaired: false, resultPath };
+		}
 		const message = `Async runner PID ${effectiveStatus.pid} is still live; status has not updated for ${now - lastUpdate}ms, so stale-run reconciliation marked the run failed because PID ownership is unverified.`;
 		return writeFailedRepair(asyncDir, effectiveStatus, resultPath, now, message);
 	}

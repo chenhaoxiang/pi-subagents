@@ -5052,7 +5052,7 @@ export async function runSubagent(
 		clearTimeout(idleTimeoutTimer);
 		idleTimeoutTimer = undefined;
 	}
-	if (!timedOut && !stopped && !interrupted && (config.timeoutMs !== undefined || config.idleTimeoutMs !== undefined) && (timeoutMessage !== undefined || idleTimeoutMessage !== undefined) && results.some((result) => result.timedOut === true && (result.error?.startsWith(timeoutMessage ?? "") || result.error?.startsWith(idleTimeoutMessage ?? "")))) {
+	if (!timedOut && !stopped && !interrupted && (config.timeoutMs !== undefined || config.idleTimeoutMs !== undefined) && (timeoutMessage !== undefined || idleTimeoutMessage !== undefined) && results.some((result) => result.timedOut === true && ((timeoutMessage !== undefined && result.error?.startsWith(timeoutMessage)) || (idleTimeoutMessage !== undefined && result.error?.startsWith(idleTimeoutMessage))))) {
 		timedOut = true;
 	}
 	disposeControlInbox();

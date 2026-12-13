@@ -639,9 +639,6 @@ export async function waitForSubagents(
 	if (params.nonBlocking && params.all) {
 		return result("nonBlocking cannot be combined with all; subscribe to one exact run id.", true);
 	}
-	if (params.nonBlocking && params.timeoutMs !== undefined) {
-		return result("timeoutMs is only supported for blocking waits; nonBlocking already returns immediately. Omit timeoutMs: the subscription uses waitTool.defaultTimeoutMs, or 60 minutes when unconfigured. No subscription was armed.", true);
-	}
 
 	let active: AsyncRunSummary[];
 	let foreground: ForegroundResumeRun[];

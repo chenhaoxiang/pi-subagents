@@ -648,6 +648,7 @@ async function runSingleAttempt(
 				result.timedOut = true;
 				clearAllToolTimeouts();
 				result.error = `Subagent idle timed out after ${options.idleTimeoutMs}ms.`;
+				timeoutCause = result.error;
 				result.finalOutput = result.error;
 				progress.status = "failed";
 				progress.error = result.error;

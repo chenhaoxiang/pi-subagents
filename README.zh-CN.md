@@ -100,7 +100,7 @@ Run parallel reviewers for correctness, tests, and unnecessary complexity.
 - mission、schedule、验收证据、结构化输出和有界结果持久化；
 - 在契约明确时使用外部 runner 或指定机器执行。
 
-支持动态添加工具的宿主，会先显示紧凑的 `subagents_enable` loader，下一次请求才提供完整 `subagent` schema；如果修改工具列表会破坏 prompt cache，则新会话直接提供 `subagent`。`bg_wait` 和 supervisor 回复随委派或已登记后台工作按需声明；恢复会话时保留已声明工具。
+新会话直接声明九个精简类型化工具（`subagent`、`subagent_agents`、`subagent_status`、`subagent_steer`、`subagent_resume`、`subagent_stop`、`subagent_wait`、`subagent_reply`、`subagent_workflow`）；低频工具通过 Pi 的 `tool_search` 按需加载。在 `codemode.mode: "only"` 模式下，脚本化工具进入 codemode，模型侧保留 `subagent_wait`。
 
 ## 可见性与控制
 
@@ -118,7 +118,7 @@ Fleet 视图展示活跃子任务、嵌套工作、artifact、需要关注的请
 
 - `timeoutMs` / `maxRuntimeMs` 是硬总时长限制；
 - `idleTimeoutMs` 只按无活动时间计时，真实流式/工具活动会续期；
-- `bg_wait` 等待指定后台运行，不能替代普通的可见监督；
+- `subagent_wait` 等待指定后台运行，不能替代普通的可见监督；
 - acceptance、gate 和 output artifact 是证据契约，不是乐观的成功字符串。
 
 ## 配置与文档
@@ -142,11 +142,11 @@ Fleet 视图展示活跃子任务、嵌套工作、artifact、需要关注的请
 
 ```bash
 npm ci --ignore-scripts --no-audit --no-fund
+npm run lint
 npm run typecheck
 npm run build:pkg
 npm run test:unit
 npm run test:integration
-npm run test:smoke:tool-activation
 ```
 
 仓库 CI 还会针对受支持的 Pi 宿主版本运行 clean-install 检查。测试套件不需要 provider 凭据，也不会启动真实生产会话。

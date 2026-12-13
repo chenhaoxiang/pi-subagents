@@ -38,14 +38,14 @@ const LAUNCH = strict({
 });
 
 /** Launch fields the model passes in `subagent.options`; `chain` only replaces workflow scripts. */
-const LAUNCH_OPTION_KEYS = ["acceptance", "agentContract", "agentScope", "artifacts", "baseRef", "chatProgress", "checkpointBeforeDeadlineMs", "control", "extensionBindings", "fast", "gate", "includeProgress", "lane", "machine", "maxOutput", "mission", "missionId", "outputMode", "outputSchema", "requireLauncher", "sessionDir", "share", "skill", "toolBudget", "toolTimeoutMs", "usageBudget"];
+const LAUNCH_OPTION_KEYS = ["acceptance", "agentContract", "agentScope", "artifacts", "baseRef", "chatProgress", "checkpointBeforeDeadlineMs", "control", "extensionBindings", "fast", "gate", "idleTimeoutMs", "includeProgress", "lane", "machine", "maxOutput", "mission", "missionId", "outputMode", "outputSchema", "requireLauncher", "sessionDir", "share", "skill", "toolBudget", "toolTimeoutMs", "usageBudget"];
 // `tasks` runs as the named workflow "parallel", which takes these two.
 const TASKS_OPTION_KEYS = ["globalConcurrencyLimit", "reuseFrom"];
 // A workflow's own deadline, its report file and the defaults its children start with.
 const WORKFLOW_DEFAULT_KEYS = ["timeoutMs", "model", "output", "context", "label"];
 const WORKFLOW_OPTION_KEYS = ["reuseFrom", "globalConcurrencyLimit", "maxSubagentSpawnsPerRun", "preflight", ...WORKFLOW_DEFAULT_KEYS, ...LAUNCH_OPTION_KEYS];
 // Every field the executor reads when it continues a run.
-const RESUME_OPTION_KEYS = ["model", "timeoutMs", "output", "async", "worktree", "baseRef", "acceptance", "toolBudget", "usageBudget", "machine", "context", "skill", "agentScope", "artifacts", "maxOutput", "share", "agentContract", "fast", "control", "outputSchema", "outputMode", "lane"];
+const RESUME_OPTION_KEYS = ["model", "timeoutMs", "idleTimeoutMs", "output", "async", "worktree", "baseRef", "acceptance", "toolBudget", "usageBudget", "machine", "context", "skill", "agentScope", "artifacts", "maxOutput", "share", "agentContract", "fast", "control", "outputSchema", "outputMode", "lane"];
 
 function checkOptions(tool: string, options: unknown, valid: readonly string[]): Record<string, unknown> | undefined {
 	if (options === undefined) return undefined;

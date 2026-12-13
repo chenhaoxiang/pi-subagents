@@ -38,7 +38,7 @@ describe("each core tool", () => {
 	it("sends the executor the flat request it stands for", async () => {
 		const { tools, requests } = coreToolsWithRecorder();
 		const cases: Array<[string, Record<string, unknown>, unknown[]]> = [
-			["subagent", { agent: "scout", task: "t", context: "fork", label: "Scan", options: { acceptance: false } }, [{ agent: "scout", task: "t", context: "fork", label: "Scan", acceptance: false }]],
+			["subagent", { agent: "scout", task: "t", context: "fork", label: "Scan", options: { acceptance: false, idleTimeoutMs: 60000 } }, [{ agent: "scout", task: "t", context: "fork", label: "Scan", acceptance: false, idleTimeoutMs: 60000 }]],
 			["subagent", { tasks: [{ agent: "a", task: "x", model: "p/m" }], worktree: true, output: false }, [{ workflow: "parallel", args: { tasks: [{ agent: "a", task: "x", model: "p/m" }] }, worktree: true, output: false }]],
 			["subagent", { agent: "scout", task: "t", output: "false" }, [{ agent: "scout", task: "t", output: false }]],
 			["subagent", { tasks: [{ agent: "a", task: "x" }], options: { globalConcurrencyLimit: 2, reuseFrom: "wf0" } }, [{ workflow: "parallel", args: { tasks: [{ agent: "a", task: "x" }] }, globalConcurrencyLimit: 2, reuseFrom: "wf0" }]],
@@ -50,8 +50,10 @@ describe("each core tool", () => {
 			["subagent_status", { id: "r1", view: "transcript", index: 1, lines: 20 }, [{ action: "status", id: "r1", view: "transcript", index: 1, lines: 20 }]],
 			["subagent_status", { id: "r1", view: "children" }, [{ action: "children.list", id: "r1" }]],
 			["subagent_status", { id: "r1", view: "debug" }, [{ action: "debug.run", id: "r1" }]],
+			["subagent_status", { id: "r1", view: "reconcile" }, [{ action: "reconcile", id: "r1" }]],
 			["subagent_steer", { id: "r1", message: "m", index: 0, mode: "follow_up" }, [{ action: "steer", id: "r1", message: "m", index: 0, mode: "follow_up" }]],
 			["subagent_resume", { id: "r1", message: "m", options: { model: "p/m", timeoutMs: 5000 } }, [{ action: "resume", id: "r1", message: "m", model: "p/m", timeoutMs: 5000 }]],
+			["subagent_resume", { id: "r1", message: "m", options: { idleTimeoutMs: 60000 } }, [{ action: "resume", id: "r1", message: "m", idleTimeoutMs: 60000 }]],
 			["subagent_resume", { id: "wf1" }, [{ action: "resume", id: "wf1" }]],
 			["subagent_resume", { id: "r1", options: { machine: "local", context: "fork", skill: "git", outputMode: "file-only" } }, [{ action: "resume", id: "r1", machine: "local", context: "fork", skill: "git", outputMode: "file-only" }]],
 			["subagent_stop", { ids: ["r1"], interrupt: true }, [{ action: "interrupt", id: "r1" }]],
@@ -81,7 +83,7 @@ describe("each core tool", () => {
 		const refusals: Array<[string, Record<string, unknown>, RegExp]> = [
 			["subagent", { agent: "a", task: "t", tasks: [{ agent: "a", task: "t" }] }, /^Error: subagent: omit top-level agent and task when passing tasks\. Set agent and task inside each tasks entry\.$/],
 			["subagent", { agent: "a", task: "t", options: { view: "fleet" } }, /^Error: subagent: unknown options key 'view'\. Valid options: acceptance, /],
-			["subagent_resume", { id: "r1", options: { view: "fleet" } }, /^Error: subagent_resume: unknown options key 'view'\. Valid options: acceptance, agentContract, agentScope, artifacts, async, baseRef, context, control, fast, lane, machine, maxOutput, model, output, outputMode, outputSchema, share, skill, timeoutMs, toolBudget, usageBudget, worktree\.$/],
+			["subagent_resume", { id: "r1", options: { view: "fleet" } }, /^Error: subagent_resume: unknown options key 'view'\. Valid options: acceptance, agentContract, agentScope, artifacts, async, baseRef, context, control, fast, idleTimeoutMs, lane, machine, maxOutput, model, output, outputMode, outputSchema, share, skill, timeoutMs, toolBudget, usageBudget, worktree\.$/],
 			["subagent_workflow", { script: "return 1;", file: "a.js" }, /^Error: subagent_workflow: pass one of script, file or name\.$/],
 			["subagent_status", { view: "debug" }, /^Error: subagent_status: view "debug" needs id\.$/],
 			["subagent_stop", { ids: ["r1", "r2"], childId: "c" }, /^Error: subagent_stop: drain and childId take a single id\.$/],
