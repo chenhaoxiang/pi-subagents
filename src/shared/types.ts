@@ -17,6 +17,7 @@ import type { WatchdogWarningDetails } from "../watchdog/types.ts";
 import type { RequiredChildExtensionSnapshot } from "./required-child-extensions.ts";
 import type { RecordedPid } from "../runs/background/stale-run-reconciler.ts";
 import type { WorkflowStopCause } from "../workflows/workflow-stop-cause.ts";
+import type { AsyncRecoveryProjection } from "../runs/shared/async-recovery.ts";
 
 export interface MaxOutputConfig {
 	bytes?: number;
@@ -271,6 +272,19 @@ export interface Usage {
 	cacheWrite: number;
 	cost: number;
 	turns: number;
+}
+
+export interface ModelAttempt {
+	model: string;
+	success: boolean;
+	exitCode?: number | null;
+	error?: string;
+	usage?: Usage;
+}
+
+export interface SkippedModel {
+	model: string;
+	reason: string;
 }
 
 export interface ToolBudgetConfig {
@@ -893,6 +907,7 @@ export interface SteeringRecoveryDescriptor {
 	/** Raw per-run bridge override. Omitted descriptors continue to use global config. */
 	intercomBridge?: IntercomBridgeConfig;
 	lane?: WorkflowLaneMetadata;
+	idleTimeoutMs?: number;
 	absoluteDeadlineAt?: number;
 	initialToolBudget?: ResolvedToolBudget;
 	maxSubagentDepth: number;
@@ -1331,6 +1346,12 @@ export interface SingleResult {
 	/** Effective thinking level used by this foreground child, when known. */
 	thinking?: string;
 	requestedModel?: string;
+	/** Models skipped before launch because they were unavailable or out of scope. */
+	skippedModels?: SkippedModel[];
+	/** Models actually attempted for this logical child, in order. */
+	attemptedModels?: string[];
+	/** Per-attempt provider/model result evidence. */
+	modelAttempts?: ModelAttempt[];
 	controlEvents?: ControlEvent[];
 	error?: string;
 	/**
@@ -1414,6 +1435,12 @@ export interface WaitCompletionChild {
 	structuredOutputPath?: string;
 	error?: string;
 	model?: string;
+	/** Models skipped before launch because they were unavailable or out of scope. */
+	skippedModels?: SkippedModel[];
+	/** Models actually attempted for this logical child, in order. */
+	attemptedModels?: string[];
+	/** Per-attempt provider/model result evidence. */
+	modelAttempts?: ModelAttempt[];
 	contextOverflow?: boolean;
 	artifactPaths?: Partial<ArtifactPaths>;
 	timeoutRecovery?: TimeoutRecoveryProjection;
@@ -1447,7 +1474,7 @@ export interface AgentCapabilityRow {
 	aliases?: string[];
 	runner: { type: "pi" } | { type: "external-cli"; adapter?: string; command: string; machine?: string; available: boolean; unavailableReason?: string; capabilities: ExternalCliCapabilities } | { type: "external-job"; provider: string; available?: boolean; capabilities: ExternalJobRunnerStatus["capabilities"] };
 	tools: { ambient: boolean; names: string[]; excludeTools?: string[]; mcpDirectTools: string[]; mutationTools?: string[] };
-	model?: { value?: string; thinking?: string | false; unavailable?: true };
+	model?: { value?: string; fallbackModels?: string[]; thinking?: string | false; unavailable?: true };
 	execution?: { defaultAsync?: boolean; timeoutMs?: number };
 	acceptance?: { policy?: AcceptanceInput; role?: AcceptanceRole };
 	output?: { path?: string; mode?: OutputMode };
@@ -1489,6 +1516,7 @@ export interface Details {
 	background?: boolean;
 	asyncDir?: string;
 	timeoutMs?: number;
+	idleTimeoutMs?: number;
 	deadlineAt?: number;
 	timedOut?: boolean;
 	stopped?: boolean;
@@ -1523,6 +1551,8 @@ export interface Details {
 	agentCapabilities?: AgentCapabilitiesSnapshot;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	capabilityAudit?: SubagentCapabilityAudit;
+	/** Read-only recovery guidance; it never dispatches or authorizes a new effect. */
+	recovery?: AsyncRecoveryProjection;
 	parallelHandoff?: ParallelHandoffReference;
 	lifecycleStatus?: {
 		processTerminal?: ProcessTerminal;
@@ -1716,6 +1746,7 @@ export interface NestedRunSummary extends NestedRunAddress {
 	endedAt?: number;
 	lastUpdate?: number;
 	timeoutMs?: number;
+	idleTimeoutMs?: number;
 	deadlineAt?: number;
 	timedOut?: boolean;
 	stopped?: boolean;
@@ -2006,6 +2037,7 @@ export interface AsyncStatus {
 	endedAt?: number;
 	lastUpdate?: number;
 	timeoutMs?: number;
+	idleTimeoutMs?: number;
 	deadlineAt?: number;
 	timedOut?: boolean;
 	stopped?: boolean;
@@ -2041,6 +2073,8 @@ export interface AsyncStatus {
 	/** Parent admission authority before the selected workflow child's descendant restrictions. */
 	admissionCapabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	capabilityAudit?: SubagentCapabilityAudit;
+	/** Read-only recovery guidance; UNKNOWN is actionable via reconcile, never an automatic retry. */
+	recovery?: AsyncRecoveryProjection;
 	workflow?: Details["workflow"];
 	workflowChildren?: WorkflowChildSummary;
 	parentWorkflowRunId?: string;
@@ -2125,6 +2159,12 @@ export interface AsyncStatus {
 		contextLimit?: number;
 		thinkingCeiling?: ThinkingLevel;
 		requestedModel?: string;
+		/** Models skipped before launch because they were unavailable or out of scope. */
+		skippedModels?: SkippedModel[];
+		/** Models actually attempted for this logical child, in order. */
+		attemptedModels?: string[];
+		/** Per-attempt provider/model result evidence. */
+		modelAttempts?: ModelAttempt[];
 		/** True when the child input exceeded the model context window. */
 		contextOverflow?: boolean;
 		totalCost?: CostSummary;
@@ -2171,6 +2211,8 @@ export interface AsyncJobState {
 	/** Parent-resolved child session root retained for trusted live transcript lookup. */
 	sessionRoot?: string;
 	status: "queued" | "running" | "complete" | "failed" | "partial" | "paused" | "stopped" | "rejected";
+	/** Read-only recovery guidance derived from the current owner status/result. */
+	recovery?: AsyncRecoveryProjection;
 	/** Short caller-facing task/goal shown in fleet surfaces when available. */
 	description?: string;
 	pid?: number;
@@ -2205,6 +2247,7 @@ export interface AsyncJobState {
 	startedAt?: number;
 	updatedAt?: number;
 	timeoutMs?: number;
+	idleTimeoutMs?: number;
 	deadlineAt?: number;
 	timedOut?: boolean;
 	stopped?: boolean;
@@ -2392,13 +2435,14 @@ export interface ForegroundRunControl {
 }
 
 export interface WaitSubscriptionRecord {
-	version: 1;
+	/** Version 2 fences owner-bound records from legacy version-1-only readers. */
+	version: 2;
 	token: string;
 	sessionId: string;
-	/** Completion owner of the process that armed the record. A record without it stays scoped to the session. */
-	completionOwnerId?: string;
-	/** The Pi process behind `completionOwnerId`. Once it is dead, the next process on the session takes the wake. */
-	completionOwnerProcess?: RecordedPid;
+	/** Native process identity of the arming runtime; legacy records are not promoted on restore. */
+	completionOwnerId: string;
+	/** A different owner may claim the subscription only after this process is proven dead. */
+	completionOwnerProcess: RecordedPid;
 	targetKind: "async" | "foreground";
 	runId: string;
 	requestedId: string;
@@ -2621,6 +2665,8 @@ export interface RunSyncOptions {
 	abortedAsStopped?: boolean;
 	interruptSignal?: AbortSignal;
 	timeoutMs?: number;
+	/** Inactivity timeout (ms); child stream/tool activity resets the timer and disables the wall-clock deadline. */
+	idleTimeoutMs?: number;
 	deadlineAt?: number;
 	/** Per-call per-tool timeout (ms), resolved with the agent/config/environment ladder at execution. */
 	toolTimeoutMs?: number;
@@ -2678,6 +2724,7 @@ export interface RunSyncOptions {
 	workflowChildPermitLaunch?: WorkflowChildPermitContext;
 	/** Registry models available for heuristic bare-model resolution */
 	availableModels?: Array<{ provider: string; id: string; fullId: string; contextWindow?: number }>;
+	/** Every provider in Pi's full catalog, so a `provider/id` never resolves under another provider. */
 	knownProviders?: import("../runs/shared/model-resolution.ts").KnownProviders;
 	modelResponseAliases?: Record<string, string[]>;
 	/** Current parent-session provider to prefer for ambiguous bare model ids */
@@ -2868,6 +2915,8 @@ export interface ExtensionConfig {
 	 * Must be a positive integer; invalid values are ignored.
 	 */
 	timeoutMs?: number;
+	/** Global default inactivity window in milliseconds. Child stream/tool activity resets it; no wall-clock cap is imposed. */
+	idleTimeoutMs?: number;
 	/**
 	 * Optional hard per-tool-call timeout in milliseconds. Bounds a single
 	 * subagent tool call inside the child; the run-level timeout remains
@@ -3021,7 +3070,7 @@ export const POLL_INTERVAL_MS = 250;
 export const WIDGET_ANIMATION_INTERVAL_MS = 1000;
 export const MAX_WIDGET_JOBS = 4;
 export const DEFAULT_SUBAGENT_MAX_DEPTH = 2;
-export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "status", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "wait", "reply", "command.status", "command.yield", "command.cancel", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model", "schedule.create", "schedule.list", "schedule.show", "schedule.history", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"] as const;
+export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "status", "reconcile", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "wait", "reply", "command.status", "command.yield", "command.cancel", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model", "schedule.create", "schedule.list", "schedule.show", "schedule.history", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"] as const;
 
 export const DEFAULT_FORK_PREAMBLE =
 	"You are a delegated subagent running from a fork of the parent session. " +

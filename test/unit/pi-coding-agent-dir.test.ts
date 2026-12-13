@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -246,36 +247,55 @@ Package skill content.
 		assert.equal(fs.existsSync(patch), true);
 	});
 
-	it("deletes old fork copies of finished runs and keeps recent, active or resumed ones", () => {
-		const forksDir = path.join(agentDir, "sessions", "--project--", "2026-11-01T00-00-00-000Z_parent", "forks");
-		const copy = (runId: string) => path.join(forksDir, runId, "child.jsonl");
-		const runIds = { finished: `fork-finished-${process.pid}`, recent: `fork-recent-${process.pid}`, active: `fork-active-${process.pid}`, resumed: `fork-resumed-${process.pid}` };
-		for (const runId of Object.values(runIds)) writeFile(copy(runId), "{}\n");
-		const oldTime = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
-		for (const runId of [runIds.finished, runIds.active, runIds.resumed]) {
-			fs.utimesSync(copy(runId), oldTime, oldTime);
-			fs.utimesSync(path.dirname(copy(runId)), oldTime, oldTime);
-		}
-		const activeStatus = path.join(ASYNC_DIR, runIds.active, "status.json");
-		writeFile(activeStatus, JSON.stringify({ runId: runIds.active, mode: "single", state: "running", startedAt: 1, lastUpdate: 1, steps: [] }));
-		// A resumed run keeps writing to its old copy under a new run id and holds that copy's session lease.
-		const lease = acquireSessionLease({ sessionFile: copy(runIds.resumed), runId: `resumed-${process.pid}`, sourceRunId: runIds.resumed });
-		try {
-			cleanupAllArtifactDirs(0);
-			assert.equal(fs.existsSync(copy(runIds.finished)), true);
+	for (const entry of ["cleanup", "extension startup"] as const) {
+		it(`keeps fork copies with missing, unknown, foreign, live or resumable ownership during ${entry}`, () => {
+			const projectSessions = path.join(agentDir, "sessions", "--project--");
+			const parentFile = path.join(projectSessions, "parent.jsonl");
+			const original = JSON.stringify({ type: "session", id: "parent", cwd });
+			writeFile(parentFile, original);
+			const forkRoot = path.join(projectSessions, "parent", "forks");
+			const copies = ["missing", "unknown", "foreign", "live", "resumable", "finished"].map((state) => ({
+				state, runId: `fork-${state}-${process.pid}`, file: path.join(forkRoot, `fork-${state}-${process.pid}`, "child.jsonl"),
+			}));
+			const oldTime = new Date(Date.now() - 100 * 24 * 60 * 60 * 1000);
+			for (const copy of copies) {
+				writeFile(copy.file, JSON.stringify({ type: "session", id: copy.runId, parentSession: parentFile, cwd }));
+				fs.utimesSync(copy.file, oldTime, oldTime);
+				fs.utimesSync(path.dirname(copy.file), oldTime, oldTime);
+				if (copy.state !== "missing") writeFile(path.join(ASYNC_DIR, copy.runId, "status.json"), JSON.stringify({
+					runId: copy.runId, mode: "single", state: copy.state === "live" || copy.state === "unknown" ? "running" : "complete",
+					startedAt: 1, lastUpdate: 1, pid: process.pid, sessionId: copy.state === "foreign" ? "other-parent" : "parent",
+					sessionFile: copy.file, steps: [], ...(copy.state === "unknown" ? { processTerminal: { state: "unknown" } } : {}),
+				}));
+			}
+			const leases = copies.filter((copy) => copy.state === "foreign" || copy.state === "resumable").map((copy) => acquireSessionLease(
+				{ sessionFile: copy.file, runId: `resume-${copy.runId}`, sourceRunId: copy.runId },
+				copy.state === "foreign" ? { hostname: "foreign-synthetic-host" } : {},
+			));
+			const oldArtifact = path.join(projectSessions, "subagent-artifacts", "old-output.md");
+			writeFile(oldArtifact, "expired artifact");
+			fs.utimesSync(oldArtifact, oldTime, oldTime);
+			try {
+				if (entry === "cleanup") cleanupAllArtifactDirs(1);
+				else {
+					const result = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", `
+						const { default: register } = await import("./src/extension/index.ts");
+						const { createEventBus } = await import("@earendil-works/pi-coding-agent");
+						register(new Proxy({ events: createEventBus(), on() {}, registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {} }, { get: (target, key) => key in target ? target[key] : () => undefined }));
+					`], { cwd: process.cwd(), env: { ...process.env, PI_SUBAGENT_CHILD: undefined }, encoding: "utf8", timeout: 10_000 });
+					assert.equal(result.status, 0, result.stderr);
+				}
+				assert.equal(fs.existsSync(oldArtifact), false, "existing artifact cleanup still runs");
+				assert.equal(fs.readFileSync(parentFile, "utf8"), original, "the original parent is untouched");
+				for (const copy of copies) assert.equal(JSON.parse(fs.readFileSync(copy.file, "utf8")).id, copy.runId, copy.state);
+			} finally {
+				for (const lease of leases) lease.release();
+				for (const copy of copies) fs.rmSync(path.join(ASYNC_DIR, copy.runId), { recursive: true, force: true });
+			}
+		});
+	}
 
-			cleanupAllArtifactDirs(1);
-			assert.equal(fs.existsSync(path.dirname(copy(runIds.finished))), false);
-			assert.equal(fs.existsSync(copy(runIds.recent)), true);
-			assert.equal(fs.existsSync(copy(runIds.active)), true);
-			assert.equal(fs.existsSync(copy(runIds.resumed)), true);
-		} finally {
-			lease.release();
-			fs.rmSync(path.dirname(activeStatus), { recursive: true, force: true });
-		}
-	});
-
-	it("deletes old fork copies kept under defaultSessionDir", () => {
+	it("keeps old fork copies under defaultSessionDir instead of deleting them", () => {
 		fs.mkdirSync(path.join(agentDir, "sessions"), { recursive: true });
 		const defaultSessionDir = path.join(tempDir, "subagent-sessions");
 		const copy = (runId: string) => path.join(defaultSessionDir, runId, "forks", runId, "child.jsonl");
@@ -288,7 +308,7 @@ Package skill content.
 
 		cleanupAllArtifactDirs(1, defaultSessionDir);
 
-		assert.equal(fs.existsSync(path.dirname(copy(finished))), false);
+		assert.equal(fs.existsSync(copy(finished)), true);
 		assert.equal(fs.existsSync(copy(recent)), true);
 	});
 

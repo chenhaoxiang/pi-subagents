@@ -125,8 +125,8 @@ import { formatHerdrMachineRunnerUnsupported, resolveMachinePlacement } from "..
 import { checkRequiredRunnerLauncher, lookupRunnerLauncher, REQUIRE_LAUNCHER_SCOPE_ERROR, resolveAgentRunnerLauncher } from "../shared/runner-launcher.ts";
 import { applyForceTopLevelAsyncOverride } from "../background/top-level-async.ts";
 import { handleMissionAction, MISSION_ACTIONS } from "../../missions/actions.ts";
-import { attachMissionToLaunchResult, missionAcceptanceStatus, prepareMissionLaunch, writeMissionAsyncBinding, type MissionLaunchBinding } from "../../missions/lifecycle.ts";
-import { MissionNotFoundError, updateMission } from "../../missions/store.ts";
+import { attachMissionToLaunchResult, missionAcceptanceStatus, prepareMissionLaunch, readMissionBinding, writeMissionAsyncBinding, type MissionLaunchBinding } from "../../missions/lifecycle.ts";
+import { MissionNotFoundError, readMission, updateMission } from "../../missions/store.ts";
 import type { MissionWorkflowChildUpdate } from "../../missions/types.ts";
 import { createMissionWorkflowState } from "../../missions/workflow-state.ts";
 import { authorityConfirmTitle, managementActionAuthority } from "../../policy/authority.ts";
@@ -393,6 +393,8 @@ export interface SubagentParamsLike {
 	async?: boolean;
 	foregroundOnly?: boolean;
 	timeoutMs?: number;
+	/** Inactivity timeout; stream/tool activity resets it and there is no wall-clock cap. */
+	idleTimeoutMs?: number;
 	maxRuntimeMs?: number;
 	/** Async runs only: steer the child to checkpoint and stop this many ms before the run deadline. */
 	checkpointBeforeDeadlineMs?: number;
@@ -537,6 +539,7 @@ interface ExecutionContextData {
 	intercomBridge: IntercomBridgeState;
 	nestedRoute?: NestedRouteInfo;
 	timeoutMs?: number;
+	idleTimeoutMs?: number;
 	deadlineAt?: number;
 	/** Raw global config.toolTimeoutMs, for per-step resolution in async runners. */
 	configToolTimeoutMs?: number;
@@ -1527,6 +1530,7 @@ function appendStepToAsyncChain(input: {
 		dynamicFanoutMaxItems: input.deps.config.chain?.dynamicFanout?.maxItems,
 		maxSubagentDepth: resolveCurrentMaxSubagentDepth(input.deps.config.maxSubagentDepth, input.deps.childRuntime),
 		configTimeoutMs: resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs),
+		defaultIdleTimeoutMs: resolveConfigDefaultTimeoutMs(input.deps.config.idleTimeoutMs),
 		contextForAgent: contextPolicy.contextForAgent,
 		worktreeBaseDir: input.deps.config.worktreeBaseDir,
 		worktreeProvider: input.deps.config.worktreeProvider,
@@ -1940,7 +1944,7 @@ async function resumeExternalJobFollowUp(input: {
 	}
 	const topLevelResume = depthState.depth === 0 && !inheritedNestedRoute(input.deps) && !input.deps.state.workflowControllers?.has(input.target.runId);
 	const requested = input.requestedTimeout.timeoutMs === undefined && input.requestedTimeout.maxRuntimeMs === undefined ? { timeoutMs: input.baseAgentConfig.defaultTimeoutMs } : input.requestedTimeout;
-	const followUpTimeout = input.absoluteDeadlineAt !== undefined ? {} : resolveSingleAgentLaunchTimeout(requested, true, resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs), input.ctx.hasUI === true);
+	const followUpTimeout = input.absoluteDeadlineAt !== undefined ? {} : resolveSingleAgentLaunchTimeout(requested, true, resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs), input.ctx.hasUI === true, resolveConfigDefaultTimeoutMs(input.deps.config.idleTimeoutMs));
 	if (followUpTimeout.error) return { content: [{ type: "text", text: followUpTimeout.error }], isError: true, details: { mode: "management", results: [] } };
 	let activeAsyncCapacity: ActiveAsyncCapacityHandle | undefined;
 	try {
@@ -2109,6 +2113,14 @@ async function resumeAsyncRun(input: {
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
+	}
+
+	if (target.kind === "live" && target.recovery?.state === "unknown") {
+		return {
+			content: [{ type: "text", text: [`Async child '${target.runId}' has UNKNOWN runner liveness. No replacement was launched.`, `Reconcile the original run first: subagent_status({ id: "${target.runId}", view: "reconcile" }).`, "Do not use subagent_resume until reconciliation proves the original runner terminal."].join("\n") }],
+			isError: true,
+			details: { mode: "management", results: [], recovery: target.recovery },
+		};
 	}
 
 	if (target.kind === "live" && !attachChain) {
@@ -2314,6 +2326,7 @@ async function resumeAsyncRun(input: {
 			fast: input.params.fast,
 			dynamicFanoutMaxItems: input.deps.config.chain?.dynamicFanout?.maxItems,
 			maxSubagentDepth: resolveCurrentMaxSubagentDepth(input.deps.config.maxSubagentDepth, input.deps.childRuntime),
+			defaultIdleTimeoutMs: resolveConfigDefaultTimeoutMs(input.deps.config.idleTimeoutMs),
 			worktreeSetupHook: input.deps.config.worktreeSetupHook,
 			configTimeoutMs: resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs),
 			worktreeSetupHookTimeoutMs: input.deps.config.worktreeSetupHookTimeoutMs,
@@ -2389,7 +2402,7 @@ async function resumeAsyncRun(input: {
 		return { content: [{ type: "text", text: `Cannot resume: run '${target.runId}' was launched with share enabled, which config ${restoredShareDisabledBy} now disables. Re-enable session sharing to resume it.` }], isError: true, details: { mode: "management", results: [] } };
 	}
 	const agentTimeoutMs = input.params.timeoutMs === undefined && input.params.maxRuntimeMs === undefined ? recoveryAgentConfig.defaultTimeoutMs : undefined;
-	const resumeTimeout = input.absoluteDeadlineAt !== undefined ? {} : resolveSingleAgentLaunchTimeout(agentTimeoutMs === undefined ? input.params : { ...input.params, timeoutMs: agentTimeoutMs }, true, resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs), input.ctx.hasUI === true);
+	const resumeTimeout = input.absoluteDeadlineAt !== undefined ? {} : resolveSingleAgentLaunchTimeout(agentTimeoutMs === undefined ? input.params : { ...input.params, timeoutMs: agentTimeoutMs }, true, resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs), input.ctx.hasUI === true, resolveConfigDefaultTimeoutMs(input.deps.config.idleTimeoutMs));
 	if (resumeTimeout.error) return { content: [{ type: "text", text: resumeTimeout.error }], isError: true, details: { mode: "management", results: [] } };
 	// A finished pane-placed child's pane may still be open, its Pi holding the transcript this resume restores; so may
 	// the pane of an earlier resume of it, recorded under that run. Close every open pane of this run or writing this
@@ -2409,6 +2422,7 @@ async function resumeAsyncRun(input: {
 	const runId = randomUUID();
 	const inheritedResumeRoute = inheritedNestedRoute(input.deps);
 	const topLevelResume = depth === 0 && !inheritedResumeRoute && !input.params.workflowParentRunId;
+	const resumeOwnerSessionId = input.deps.state.currentSessionId;
 	let activeAsyncCapacity: ActiveAsyncCapacityHandle | undefined;
 	try {
 		activeAsyncCapacity = !topLevelResume ? undefined : target.source === "async"
@@ -2552,7 +2566,9 @@ async function resumeAsyncRun(input: {
 		...(recoveryDescriptor?.skills ? { skills: [...recoveryDescriptor.skills] } : {}),
 		...(acceptance !== undefined ? { acceptance } : {}),
 		...(resumeTimeout.timeoutMs !== undefined ? { timeoutMs: resumeTimeout.timeoutMs } : {}),
+		...(recoveryDescriptor?.idleTimeoutMs !== undefined ? { idleTimeoutMs: recoveryDescriptor.idleTimeoutMs } : input.params.idleTimeoutMs !== undefined ? { idleTimeoutMs: input.params.idleTimeoutMs } : resumeTimeout.idleTimeoutMs !== undefined ? { idleTimeoutMs: resumeTimeout.idleTimeoutMs } : {}),
 		...(input.absoluteDeadlineAt !== undefined ? { absoluteDeadlineAt: input.absoluteDeadlineAt } : {}),
+		...(input.params.toolTimeoutMs !== undefined ? { toolTimeoutMs: input.params.toolTimeoutMs } : {}),
 		...(input.params.toolBudget !== undefined ? { toolBudget: input.params.toolBudget } : {}),
 		nestedRoute,
 		revivedNestedScopes,
@@ -2625,13 +2641,40 @@ async function resumeAsyncRun(input: {
 		revivedTarget ? `Intercom target: ${revivedTarget} (if registered)` : undefined,
 		`Status if needed: ${toolCall("subagent_status", { id: revivedId })}`,
 	].filter((line): line is string => Boolean(line));
-	return {
+	const revivedResult: AgentToolResult<Details> = {
 		content: [{ type: "text", text: formatAsyncStartedMessage(lines.join("\n"), input.ctx.hasUI) }],
 		details: {
 			...result.details,
 			...(target.launchContractDigest ? { sourceLaunchContractDigest: target.launchContractDigest } : {}),
 		},
 	};
+	if (!topLevelResume || target.source !== "async" || target.mode !== "single" || !sourceAsyncDir) return revivedResult;
+	try {
+		const sourceStatus = readStatus(sourceAsyncDir);
+		if (sourceStatus?.isNested || sourceStatus?.parentWorkflowRunId) return revivedResult;
+		const binding = readMissionBinding(sourceAsyncDir);
+		if (!binding) return revivedResult;
+		if (sourceStatus?.runId !== target.runId || sourceStatus.mode !== "single") {
+			throw new Error(`Source run '${target.runId}' no longer has matching single-run status.`);
+		}
+		const mission = readMission(binding.location, binding.missionId);
+		// Run admission may allow owner succession; mission inheritance in this path requires the exact native owner.
+		if (!resumeOwnerSessionId || sourceStatus?.sessionId !== resumeOwnerSessionId || mission.ownerSessionId !== resumeOwnerSessionId) {
+			throw new Error(`Source run '${target.runId}' and mission '${binding.missionId}' must belong to the current parent session.`);
+		}
+		if (mission.id !== binding.missionId || !mission.runs.some((run) => run.runId === target.runId && run.mode === "single" && run.asyncDir && path.resolve(run.asyncDir) === path.resolve(sourceAsyncDir))) {
+			throw new Error(`Mission '${binding.missionId}' does not link source run '${target.runId}' at '${sourceAsyncDir}'.`);
+		}
+		return attachMissionToLaunchResult({ binding, result: revivedResult });
+	} catch (error) {
+		return {
+			...revivedResult,
+			details: {
+				...revivedResult.details,
+				missionWarning: `Mission tracking unavailable after resume launch; mission association incomplete: ${error instanceof Error ? error.message : String(error)}`,
+			},
+		};
+	}
 }
 
 function resultSummaryForIntercom(result: SingleResult): string {
@@ -3190,6 +3233,12 @@ function applySingleAgentLaunchDefaults(params: SubagentParamsLike, agents: Agen
 	if ((params.chain?.length ?? 0) > 0 || (params.tasks?.length ?? 0) > 0 || !params.agent) return params;
 	const agent = agents.find((candidate) => candidate.name === params.agent);
 	if (!agent) return params;
+	if (agent.defaultIdleTimeoutMs !== undefined
+		&& params.idleTimeoutMs === undefined
+		&& params.timeoutMs === undefined
+		&& params.maxRuntimeMs === undefined) {
+		return { ...params, idleTimeoutMs: agent.defaultIdleTimeoutMs };
+	}
 	const parentTimeoutMs = params.timeoutMs === undefined && params.maxRuntimeMs === undefined && agent.defaultTimeoutMs === undefined && params.workflowParentDeadlineAt !== undefined
 		? Math.max(1, params.workflowParentDeadlineAt - Date.now())
 		: undefined;
@@ -3245,9 +3294,28 @@ function timerDelayOverflowError(name: string, value: unknown): string | undefin
 		: undefined;
 }
 
-export function resolveForegroundTimeout(params: SubagentParamsLike, defaultTimeoutMs?: number): { timeoutMs?: number; error?: string } {
+export { resolveConfigDefaultTimeoutMs } from "../../extension/config.ts";
+
+export function resolveForegroundTimeout(
+	params: SubagentParamsLike,
+	defaultTimeoutMs?: number,
+	defaultIdleTimeoutMs?: number,
+): { timeoutMs?: number; idleTimeoutMs?: number; error?: string } {
 	const rawTimeout = params.timeoutMs;
 	const rawMaxRuntime = params.maxRuntimeMs;
+	const rawIdleTimeout = params.idleTimeoutMs;
+	if (rawIdleTimeout !== undefined && (rawTimeout !== undefined || rawMaxRuntime !== undefined)) {
+		return { error: "idleTimeoutMs cannot be combined with timeoutMs or maxRuntimeMs." };
+	}
+	if (rawIdleTimeout !== undefined || (rawTimeout === undefined && rawMaxRuntime === undefined && defaultIdleTimeoutMs !== undefined)) {
+		const idleTimeoutMs = rawIdleTimeout ?? defaultIdleTimeoutMs;
+		if (typeof idleTimeoutMs !== "number" || !Number.isInteger(idleTimeoutMs) || idleTimeoutMs <= 0) {
+			return { error: "idleTimeoutMs must be a positive integer." };
+		}
+		const overflowError = timerDelayOverflowError("idleTimeoutMs", idleTimeoutMs);
+		if (overflowError) return { error: overflowError };
+		return { idleTimeoutMs };
+	}
 	if (rawTimeout === undefined && rawMaxRuntime === undefined) {
 		return defaultTimeoutMs === undefined ? {} : { timeoutMs: defaultTimeoutMs };
 	}
@@ -3276,12 +3344,22 @@ export function resolveForegroundTimeout(params: SubagentParamsLike, defaultTime
  * set — even with a config default — while their runner children resolve separate
  * deadlines. Exported so the executor wiring is directly testable.
  */
-export function resolveSingleAgentLaunchTimeout(params: SubagentParamsLike, async: boolean, configDefaultTimeoutMs?: number, interactive = false): { timeoutMs?: number; error?: string } {
+export function resolveSingleAgentLaunchTimeout(
+	params: SubagentParamsLike,
+	async: boolean,
+	configDefaultTimeoutMs?: number,
+	interactive = false,
+	configDefaultIdleTimeoutMs?: number,
+): { timeoutMs?: number; idleTimeoutMs?: number; error?: string } {
 	const isComposite = (params.chain?.length ?? 0) > 0 || (params.tasks?.length ?? 0) > 0 || params.workflowScript !== undefined;
 	const foregroundDefault = configDefaultTimeoutMs ?? DEFAULT_FOREGROUND_TIMEOUT_MS;
 	const asyncSingleDefault = configDefaultTimeoutMs ?? (interactive ? undefined : DEFAULT_ASYNC_TIMEOUT_MS);
 	const defaultTimeoutMs = !async ? foregroundDefault : isComposite ? undefined : asyncSingleDefault;
-	return resolveForegroundTimeout(params, defaultTimeoutMs);
+	if (async && isComposite && params.idleTimeoutMs !== undefined) {
+		return { error: "idleTimeoutMs is only supported for single-agent launches." };
+	}
+	const defaultIdleTimeoutMs = isComposite && async ? undefined : configDefaultIdleTimeoutMs;
+	return resolveForegroundTimeout(params, defaultTimeoutMs, defaultIdleTimeoutMs);
 }
 
 function resolveToolBudget(
@@ -3430,7 +3508,7 @@ function resolveStaticLaunchSummary(input: {
 			input.parentModel,
 			input.availableModels,
 			agentConfig?.modelProvider ?? input.currentProvider,
-			{ scope: modelScopes, knownProviders: input.knownProviders },
+			{ ...(modelScopes.length === 0 ? {} : { scope: modelScopes }), knownProviders: input.knownProviders },
 		);
 	const thinkingOverride = externalRunner ? undefined : input.thinkingOverrideForTask();
 	const thinking = externalRunner ? undefined : resolveEffectiveThinking(model, thinkingOverride ?? agentConfig?.thinking);
@@ -3886,6 +3964,7 @@ async function runAsyncPath(data: ExecutionContextData, deps: ExecutorDeps): Pro
 			extensionBindings: params.extensionBindings,
 			acceptance: params.acceptance,
 			timeoutMs: data.timeoutMs,
+			idleTimeoutMs: data.idleTimeoutMs,
 			toolBudget: data.toolBudget,
 			usageBudget: data.usageBudget,
 			configToolBudget: data.configToolBudget,
@@ -4708,6 +4787,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 			deadlineAt,
 			toolTimeoutMs: params.toolTimeoutMs,
 			configToolTimeoutMs: data.configToolTimeoutMs,
+			idleTimeoutMs: data.idleTimeoutMs,
 			toolBudget: effectiveToolBudget.toolBudget,
 			usageBudget: data.usageBudget ?? data.inheritedUsageBudget,
 			capabilityCeiling: data.capabilityCeiling,
@@ -5369,6 +5449,14 @@ export function prepareWorkflowLaunchParams(
 			throw new Error("gate is not supported with retained resume; resume uses the retained child contract.");
 		}
 		const timeoutMs = childParams.timeoutMs ?? childParams.maxRuntimeMs ?? workflowDefaults.timeoutMs ?? workflowDefaults.maxRuntimeMs;
+		const idleTimeoutMs = childParams.idleTimeoutMs ?? workflowDefaults.idleTimeoutMs;
+		if (idleTimeoutMs !== undefined && timeoutMs !== undefined) {
+			throw new Error("idleTimeoutMs cannot be combined with timeoutMs or maxRuntimeMs.");
+		}
+		if (childParams.timeoutMs !== undefined && childParams.maxRuntimeMs !== undefined && childParams.timeoutMs !== childParams.maxRuntimeMs) {
+			throw new Error("timeoutMs and maxRuntimeMs are aliases; provide only one value or use the same value for both.");
+		}
+		const toolTimeoutMs = childParams.toolTimeoutMs ?? workflowDefaults.toolTimeoutMs;
 		const toolBudget = childParams.toolBudget ?? workflowDefaults.toolBudget;
 		const intercomBridge = childParams.intercomBridge ?? workflowDefaults.intercomBridge;
 		const worktree = childParams.worktree ?? workflowDefaults.worktree;
@@ -5402,6 +5490,8 @@ export function prepareWorkflowLaunchParams(
 			...(options.runFanoutBudget ? { runFanoutBudget: { ...options.runFanoutBudget, parentPath: `${options.runFanoutBudget.parentPath ? `${options.runFanoutBudget.parentPath}/` : ""}workflow[${workflowKey}]` } } : {}),
 			...(options.missionDetached ? { mission: false } : {}),
 			...(timeoutMs !== undefined ? { timeoutMs: timeoutMs as number } : {}),
+			...(idleTimeoutMs !== undefined ? { idleTimeoutMs: idleTimeoutMs as number } : {}),
+			...(toolTimeoutMs !== undefined ? { toolTimeoutMs: toolTimeoutMs as number } : {}),
 			...(toolBudget !== undefined ? { toolBudget: toolBudget as ToolBudgetConfig } : {}),
 			...(control !== undefined ? { control } : {}),
 			...(intercomBridge !== undefined ? { intercomBridge: intercomBridge as IntercomBridgeConfig } : {}),
@@ -7564,6 +7654,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } };
 				}
 			}
+			if (action === "reconcile") {
+				return inspectSubagentStatus({ ...paramsWithResolvedCwd, action: "reconcile" }, omitUndefinedProperties({ state: deps.state, nested: nestedResolutionScopeForExecutor(deps), sessionRoots: trustedSessionRoots(ctx.sessionManager.getSessionFile() ?? null, deps), abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) }));
+			}
 			if (action === "status" || action === "debug.run") {
 				if (!preserveActiveSession) deps.state.currentSessionId = resolveCurrentSessionId(ctx.sessionManager);
 				const targetRunId = paramsWithResolvedCwd.id ?? paramsWithResolvedCwd.runId;
@@ -8127,6 +8220,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			effectiveAsync,
 			resolveConfigDefaultTimeoutMs(deps.config.timeoutMs),
 			ctx.hasUI === true,
+			resolveConfigDefaultTimeoutMs(deps.config.idleTimeoutMs),
 		);
 		if (foregroundTimeout.error) return buildRequestedModeError(effectiveParams, foregroundTimeout.error);
 		const controlConfig = resolveControlConfig(deps.config.control, effectiveParams.control);
@@ -8332,6 +8426,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			intercomBridge,
 			nestedRoute,
 			timeoutMs: foregroundTimeout.timeoutMs,
+			idleTimeoutMs: foregroundTimeout.idleTimeoutMs,
 			toolBudget: runToolBudget.toolBudget,
 			usageBudget: usageBudget.budget,
 			inheritedUsageBudget,

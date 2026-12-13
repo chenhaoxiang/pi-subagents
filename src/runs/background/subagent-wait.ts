@@ -30,17 +30,18 @@ import { formatResumeFirstFailedRunsNote } from "./resume-guidance.ts";
 import { formatTimeoutRecoveryLines } from "../shared/mutation-evidence.ts";
 import { waitCall } from "../../shared/wait-call.ts";
 import { toolCall } from "../../shared/tool-call.ts";
+import { minimalWaitParameters } from "./wait-parameters.ts";
 
 const ACTIVE_STATES: ReadonlyArray<AsyncRunSummary["state"]> = ["queued", "running"];
 
-const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000; // 60 minutes
 const MIN_POLL_INTERVAL_MS = 250;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 
 export interface SubagentWaitParams {
 	/** Optional run id/prefix to wait for. When omitted, waits across every active run in this session. */
 	id?: string;
-	/** Arm a durable exact-run wake subscription and return immediately. Requires id. */
+	/** Arm a durable exact-run wake subscription and return immediately. Requires id; cannot be combined with timeoutMs. */
 	nonBlocking?: boolean;
 	/**
 	 * When true, block until EVERY active run in this session (or matching `id`)
@@ -48,6 +49,7 @@ export interface SubagentWaitParams {
 	 * item finishes or needs attention. Ignored when `id` targets a single run.
 	 */
 	all?: boolean;
+	/** Blocking waits only. Defaults to 60 minutes; subscriptions use that default window directly. */
 	timeoutMs?: number;
 	/** False keeps a blocking wait open through all attention except supervisor/contact requests, such as idle time, a tool held open, or repeated tool failures. */
 	stopOnAttention?: boolean;
@@ -69,6 +71,8 @@ export interface SubagentWaitDeps {
 	kill?: (pid: number, signal?: NodeJS.Signals | 0) => boolean;
 	now?: () => number;
 	pollIntervalMs?: number;
+	/** Configured blocking window and non-blocking subscription lifetime. */
+	defaultTimeoutMs?: number;
 	/** Injectable sleep for tests. */
 	sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 	/** Internal auto-drain mode waits through needs-attention states. */
@@ -82,7 +86,7 @@ export interface SubagentWaitDeps {
 	/** Aborted when the user sends a message; the wait then yields without an error. */
 	userInputSignal?: AbortSignal;
 	/** Arm a durable exact-target wait subscription in a long-lived interactive runtime. */
-	subscribe?: (input: { targetKind: "async" | "foreground"; runId: string; requestedId: string; timeoutMs: number }) => { token: string; expiresAt: number };
+	subscribe?: (input: { targetKind: "async" | "foreground"; runId: string; requestedId: string; timeoutMs: number }) => { token: string; expiresAt: number; reused?: boolean };
 	/** Injectable provider protocol surfaces for deterministic tests. */
 	backgroundWork?: {
 		snapshot(sessionIds: readonly string[], nowMs: number): BackgroundWorkSnapshot;
@@ -613,13 +617,19 @@ export async function waitForSubagents(
 	signal: AbortSignal | undefined,
 	deps: SubagentWaitDeps,
 ): Promise<AgentToolResult<Details>> {
+	try {
+		params = minimalWaitParameters(params as unknown as Record<string, unknown>);
+	} catch (error) {
+		return result(error instanceof Error ? error.message : String(error), true);
+	}
 	if (!deps.state.currentSessionId) {
 		return result("subagent_wait requires an active session identity to scope background work safely.", true);
 	}
 
 	const now = deps.now ?? Date.now;
 	const pollIntervalMs = Math.max(MIN_POLL_INTERVAL_MS, deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
-	const timeoutMs = params.timeoutMs !== undefined && params.timeoutMs > 0 ? params.timeoutMs : DEFAULT_TIMEOUT_MS;
+	const defaultTimeoutMs = deps.defaultTimeoutMs !== undefined && deps.defaultTimeoutMs > 0 ? deps.defaultTimeoutMs : DEFAULT_TIMEOUT_MS;
+	const timeoutMs = params.timeoutMs !== undefined && params.timeoutMs > 0 ? params.timeoutMs : defaultTimeoutMs;
 	const startedAt = now();
 	const sessionId = deps.state.currentSessionId;
 	const waitForAll = params.id ? true : params.all === true;
@@ -628,6 +638,9 @@ export async function waitForSubagents(
 	}
 	if (params.nonBlocking && params.all) {
 		return result("nonBlocking cannot be combined with all; subscribe to one exact run id.", true);
+	}
+	if (params.nonBlocking && params.timeoutMs !== undefined) {
+		return result("timeoutMs is only supported for blocking waits; nonBlocking already returns immediately. Omit timeoutMs: the subscription uses waitTool.defaultTimeoutMs, or 60 minutes when unconfigured. No subscription was armed.", true);
 	}
 
 	let active: AsyncRunSummary[];
@@ -668,13 +681,22 @@ export async function waitForSubagents(
 				return result(error instanceof Error ? error.message : String(error), true);
 			}
 		}
+		if (selected?.kind === "async" && params.nonBlocking && deps.subscribe && !deps.nestedRootRunId
+			&& !selected.run.parentWorkflowRunId && selected.run.sessionId === sessionId
+			&& selected.run.scheduleOrigin?.quiet !== true
+			&& deps.state.completionOwnerId && selected.run.completionOwnerId === deps.state.completionOwnerId) {
+			return result(`Ordinary async subagent run "${selected.id}" already wakes this parent natively; no wait subscription was armed. Return control and consume the native completion notice. Do not poll status or re-arm this wait.`);
+		}
 		if (selected && params.nonBlocking) {
 			if (!deps.subscribe) {
 				return result("Non-blocking wait subscriptions require a long-lived interactive subagent runtime; this runtime can only use blocking subagent_wait calls.", true);
 			}
 			try {
 				const registration = deps.subscribe({ targetKind: selected.kind, runId: selected.id, requestedId: params.id, timeoutMs });
-				return result(`Armed wait subscription ${registration.token} for exact ${selected.kind} run ${selected.id}. Returning immediately; this session will be woken on completion, failure, attention, reconciliation failure, or timeout. Inspect armed subscriptions with ${toolCall("subagent_status")}.`);
+				const action = registration.reused
+					? `Wait subscription ${registration.token} is already armed for exact ${selected.kind} run ${selected.id}; no duplicate was created.`
+					: `Armed wait subscription ${registration.token} for exact ${selected.kind} run ${selected.id}.`;
+				return result(`${action} Subscription window: ${formatDuration(Math.max(0, registration.expiresAt - now()))}. Returning immediately; this session will be woken on completion, failure, attention, reconciliation failure, or wait-window expiry. Expiry does not stop the targeted run. Inspect armed subscriptions with ${toolCall("subagent_status")}.`);
 			} catch (error) {
 				return result(error instanceof Error ? error.message : String(error), true);
 			}

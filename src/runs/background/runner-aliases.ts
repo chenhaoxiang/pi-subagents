@@ -37,6 +37,10 @@ const CHORD_PEER_ALIASES: typeof HOST_PEER_ALIASES = [
 	{ specifier: "@earendil-works/chord/context", pkg: "@earendil-works/chord", subpath: "./context" },
 ];
 
+// Pi 1.0 removed the legacy Node-specific core export. It is only optional for
+// known Pi 1.x+ hosts; unknown and pre-1.0 hosts remain fail-closed.
+const OPTIONAL_ON_PI_1_ALIASES = new Set(["@earendil-works/pi-agent-core/node"]);
+
 const SCHEMA_PACKAGE = "@earendil-works/pi-schema";
 
 interface PackageManifest {
@@ -54,6 +58,21 @@ function readManifest(packageDir: string): PackageManifest | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+function isPiOneOrNewer(version: unknown): boolean {
+	if (typeof version !== "string") return false;
+	// Maintained fork revisions retain the stable community host API. Do not
+	// generalize this exception to beta, build metadata or arbitrary prereleases.
+	const match = /^(\d+)\.\d+\.\d+$/.exec(version)
+		?? /^(0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})-fork\.[1-9]\d{0,5}$/.exec(version);
+	return match !== null && Number(match[1]) >= 1;
+}
+
+function mayOmitAlias(hostManifest: PackageManifest | undefined, specifier: string): boolean {
+	return typeof hostManifest !== "undefined"
+		&& isPiOneOrNewer(hostManifest.version)
+		&& OPTIONAL_ON_PI_1_ALIASES.has(specifier);
 }
 
 const BLOCKED_EXPORT = Symbol("blocked export");
@@ -146,18 +165,24 @@ export function resolveHostPeerAliases(piPackageRoot: string): { aliases: Record
 	const aliases: Record<string, string> = {};
 	const missing: string[] = [];
 	const hostManifest = readManifest(piPackageRoot);
-	// Chord is aliased whenever the host provides it, but required only when the host
-	// manifest declares it (Pi 0.85 through 1.1), so a declared-but-missing chord still
-	// fails closed. An unreadable host manifest keeps it required rather than hiding a broken install.
-	const chordRequired = !hostManifest || declaresDependency(hostManifest, CHORD_PACKAGE);
+	// Only identified stable community/fork hosts may omit chord before 0.85 or
+	// from 1.2 onward. Declared-but-missing chord and unknown hosts fail closed.
+	const stableVersion = typeof hostManifest?.version === "string"
+		? /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})(?:-fork\.[1-9]\d{0,5})?$/.exec(hostManifest.version)
+		: null;
+	const knownChordless = stableVersion !== null && (Number(stableVersion[1]) === 0
+		? Number(stableVersion[2]) < 85
+		: Number(stableVersion[1]) > 1 || Number(stableVersion[2]) >= 2);
+	const chordRequired = !knownChordless || declaresDependency(hostManifest!, CHORD_PACKAGE);
 	for (const { specifier, pkg, subpath, optional } of [...HOST_PEER_ALIASES, ...CHORD_PEER_ALIASES]) {
 		const packageDir = findPeerPackageDir(piPackageRoot, pkg, hostManifest?.name);
 		const target = packageDir ? resolvePackageSubpath(packageDir, subpath) : undefined;
-		// An optional subpath the package does not declare is unreachable, so skip it; a declared but missing file still fails.
-		if (optional && packageDir && target === undefined) continue;
+		// Only a positively identified Pi 1.x host may omit the removed export; unknown
+		// and pre-1.0 hosts remain fail-closed even when the subpath is absent.
+		if (optional && packageDir && target === undefined && mayOmitAlias(hostManifest, specifier)) continue;
 		// Native loaders short-circuit resolution, so aliases must retain the real package's dependency scope.
 		if (target && fs.existsSync(target)) aliases[specifier] = fs.realpathSync(target);
-		else if (pkg !== CHORD_PACKAGE || chordRequired) missing.push(specifier);
+		else if ((pkg !== CHORD_PACKAGE || chordRequired) && (target !== undefined || !mayOmitAlias(hostManifest, specifier))) missing.push(specifier);
 	}
 	// Pi 1.5+ pi-ai imports pi-schema; without it a child dies after its launch was accepted. pi-ai's
 	// own import already reaches the right copy, so this is only a presence check, never an alias:

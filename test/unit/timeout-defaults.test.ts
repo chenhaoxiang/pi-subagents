@@ -33,6 +33,31 @@ describe("single-agent launch timeout wiring", () => {
 		});
 	});
 
+	it("idleTimeoutMs replaces the wall-clock default", () => {
+		assert.deepEqual(resolveSingleAgentLaunchTimeout({ idleTimeoutMs: 1_800_000 }, true), {
+			idleTimeoutMs: 1_800_000,
+		});
+		assert.deepEqual(resolveSingleAgentLaunchTimeout({}, true, undefined, false, 86_400_000), {
+			idleTimeoutMs: 86_400_000,
+		});
+	});
+
+	it("keeps an explicit legacy hard timeout as a wall-clock deadline", () => {
+		assert.deepEqual(resolveSingleAgentLaunchTimeout({ timeoutMs: 1_800_000 }, true, undefined, false, 86_400_000), {
+			timeoutMs: 1_800_000,
+		});
+	});
+
+	it("rejects combining idleTimeoutMs with a hard timeout", () => {
+		const result = resolveSingleAgentLaunchTimeout({ idleTimeoutMs: 1_800_000, timeoutMs: 5_000 }, true);
+		assert.match(result.error ?? "", /cannot be combined/);
+	});
+
+	it("rejects a composite async idle timeout instead of silently dropping it", () => {
+		const result = resolveSingleAgentLaunchTimeout({ chain: [{ agent: "worker", task: "x" }], idleTimeoutMs: 1_800_000 }, true);
+		assert.match(result.error ?? "", /only supported for single-agent launches/);
+	});
+
 	it("maxRuntimeMs alias wins over the async default", () => {
 		assert.deepEqual(resolveSingleAgentLaunchTimeout({ maxRuntimeMs: 7_000 }, true), {
 			timeoutMs: 7_000,

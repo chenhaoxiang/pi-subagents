@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { formatDuration, formatModelThinking, formatTokens, shortenPath, formatCurrentContextUsage } from "../../shared/formatters.ts";
 import { previewDisplayText } from "../../shared/display-text.ts";
 import { formatActivityLabel, formatParallelOutcome } from "../../shared/status-format.ts";
-import { type ActivityState, type AsyncJobStep, type AsyncParallelGroupStatus, type AsyncStatus, type CostSummary, type Details, type HostStepNode, type HostStepState, type LaunchResolvedChildExtensions, type RuntimeAcknowledgedChildExtensions, type NestedRunSummary, type SteeringStatus, type SubagentRunMode, type TimeoutRecoveryProjection, type TokenUsage, type TurnBudgetState, type UsageBudgetState, type WorktreeNaming, type WorkflowPreflight, type WorkflowGraphSnapshot } from "../../shared/types.ts";
+import { type ActivityState, type AsyncJobStep, type AsyncParallelGroupStatus, type AsyncStatus, type CostSummary, type Details, type HostStepNode, type HostStepState, type LaunchResolvedChildExtensions, type RuntimeAcknowledgedChildExtensions, type ModelAttempt, type NestedRunSummary, type ScheduleOrigin, type SkippedModel, type SteeringStatus, type SubagentRunMode, type TimeoutRecoveryProjection, type TokenUsage, type TurnBudgetState, type UsageBudgetState, type WorktreeNaming, type WorkflowPreflight, type WorkflowGraphSnapshot } from "../../shared/types.ts";
 import type { ResolvedSubagentCapabilityCeiling, SubagentCapabilityAudit } from "../shared/capability-ceiling.ts";
 import { isStatusAccessError, readStatus } from "../../shared/utils.ts";
 import { attachRootChildrenToSteps, buildNestedRouteIndex, findNestedRouteForRootId, type NestedRoute, projectNestedEvents } from "../shared/nested-events.ts";
@@ -29,6 +29,7 @@ import { formatWorkflowChecklistText, projectWorkflowChecklist } from "../../wor
 import type { RawDrainStatusObserver } from "../shared/readonly-drain-observation.ts";
 import { childWatchdogProgressForModel } from "../../watchdog/child-status.ts";
 import { ownerSessionIds } from "../shared/run-ownership.ts";
+import { projectAsyncRecovery } from "../shared/async-recovery.ts";
 
 interface AsyncRunStepSummary {
 	index: number;
@@ -73,6 +74,9 @@ interface AsyncRunStepSummary {
 	contextLimit?: number;
 	thinking?: string;
 	requestedModel?: string;
+	skippedModels?: SkippedModel[];
+	attemptedModels?: string[];
+	modelAttempts?: ModelAttempt[];
 	sessionFile?: string;
 	transcriptPath?: string;
 	error?: string;
@@ -98,6 +102,8 @@ interface AsyncRunStepSummary {
 
 export interface AsyncRunSummary {
 	id: string;
+	completionOwnerId?: string;
+	scheduleOrigin?: ScheduleOrigin;
 	asyncDir: string;
 	toolCallId?: string;
 	sessionId?: string;
@@ -111,6 +117,7 @@ export interface AsyncRunSummary {
 	turnCount?: number;
 	toolCount?: number;
 	steering?: SteeringStatus;
+	recovery?: ReturnType<typeof projectAsyncRecovery>;
 	mode: SubagentRunMode;
 	context?: ContextSummary;
 	cwd?: string;
@@ -119,6 +126,7 @@ export interface AsyncRunSummary {
 	lastUpdate?: number;
 	endedAt?: number;
 	timeoutMs?: number;
+	idleTimeoutMs?: number;
 	deadlineAt?: number;
 	timedOut?: boolean;
 	stopped?: boolean;
@@ -393,6 +401,9 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 			...(stepThinking ? { thinking: stepThinking } : {}),
 			...(step.thinkingCeiling ? { thinkingCeiling: step.thinkingCeiling } : {}),
 			...(step.requestedModel ? { requestedModel: step.requestedModel } : {}),
+			...(step.skippedModels?.length ? { skippedModels: step.skippedModels.map((model) => ({ ...model })) } : {}),
+			...(step.attemptedModels?.length ? { attemptedModels: [...step.attemptedModels] } : {}),
+			...(step.modelAttempts?.length ? { modelAttempts: step.modelAttempts.map((attempt) => ({ ...attempt, usage: attempt.usage ? { ...attempt.usage } : undefined })) } : {}),
 			...(step.sessionFile ? { sessionFile: step.sessionFile } : {}),
 			...(step.transcriptPath ? { transcriptPath: step.transcriptPath } : {}),
 			...(step.error ? { error: step.error } : {}),
@@ -421,11 +432,28 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 		};
 	});
 	attachRootChildrenToSteps(status.runId || path.basename(asyncDir), summarizedSteps, undefined);
+	const recovery = status.recovery?.state === "unknown" ? status.recovery : projectAsyncRecovery({
+		runId: status.runId || path.basename(asyncDir),
+		state: status.state,
+		sessionId: status.sessionId,
+		processTerminal,
+		sessionFile: status.sessionFile,
+		sessionFileAvailable: status.sessionFile ? fs.existsSync(status.sessionFile) : undefined,
+		steps: summarizedSteps.map((step, index) => ({
+			index,
+			sessionFile: step.sessionFile,
+			sessionFileAvailable: step.sessionFile ? fs.existsSync(step.sessionFile) : undefined,
+			runnerType: step.runner?.type === "external-cli" || step.runner?.type === "external-job" ? step.runner.type : "pi",
+			status: step.status,
+		})),
+	});
 	return {
 		id: status.runId || path.basename(asyncDir),
 		asyncDir,
 		...(status.toolCallId ? { toolCallId: status.toolCallId } : {}),
 		...(status.sessionId ? { sessionId: status.sessionId } : {}),
+		...(status.completionOwnerId ? { completionOwnerId: status.completionOwnerId } : {}),
+		...(status.scheduleOrigin ? { scheduleOrigin: status.scheduleOrigin } : {}),
 		state: status.state,
 		...(status.error ? { error: status.error } : {}),
 		activityState,
@@ -444,6 +472,7 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 		lastUpdate: status.lastUpdate,
 		endedAt: status.endedAt,
 		...(status.timeoutMs !== undefined ? { timeoutMs: status.timeoutMs } : {}),
+		...(status.idleTimeoutMs !== undefined ? { idleTimeoutMs: status.idleTimeoutMs } : {}),
 		...(status.deadlineAt !== undefined ? { deadlineAt: status.deadlineAt } : {}),
 		...(status.timedOut !== undefined ? { timedOut: status.timedOut } : {}),
 		...(status.stopped !== undefined ? { stopped: status.stopped } : {}),
@@ -459,6 +488,7 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 		steps: summarizedSteps,
 		...(nestedWarnings.length ? { nestedWarnings } : {}),
 		...(processTerminal ? { processTerminal } : {}),
+		recovery,
 		...(runFanoutBudget ? { runFanoutBudget } : {}),
 		...(status.launchContractDigest ? { launchContractDigest: status.launchContractDigest } : {}),
 		...(status.launchResolvedExtensions ? { launchResolvedExtensions: status.launchResolvedExtensions } : {}),

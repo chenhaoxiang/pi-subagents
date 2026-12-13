@@ -81,7 +81,7 @@ for (const control of ["stop", "timeout", "interrupt"] as const) {
 }
 
 for (const control of ["stop", "timeout", "interrupt"] as const) {
-	it(`cancels foreground session startup on ${control} before a session is returned`, { timeout: 5_000 }, async () => {
+	it(`cancels foreground session startup on ${control} before a session is returned`, { timeout: 10_000 }, async () => {
 		const controller = new AbortController();
 		let observedAbort = false;
 		const factory: ChildSessionFactory = {

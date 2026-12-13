@@ -2,9 +2,29 @@
   <img src="https://raw.githubusercontent.com/nicobailon/pi-subagents/main/banner.png" alt="pi-subagents" width="1100">
 </p>
 
-# pi-subagents
+# pi-subagents — maintained fork
+
+English | [中文](README.zh-CN.md)
 
 `pi-subagents` lets Pi delegate work to focused child agents. Use it for code review, scouting, implementation, parallel audits, saved workflows, background jobs, and anything else that benefits from a second or third set of model eyes.
+
+This repository is the maintained fork at <https://github.com/chenhaoxiang/pi-subagents> of [nicobailon/pi-subagents](https://github.com/nicobailon/pi-subagents).
+
+Release candidate `0.91.0-fork.2` integrates community `main` through `5781b594` (the 0.91 nine typed tools, codemode support, remote Herdr Core placement, pane-placed resume, and workflow/resume fixes) while retaining the maintained fork's heterogeneous-model fallback, activity-based `idleTimeoutMs`, runner/Pi 1.x compatibility, UNKNOWN reconciliation, MCP readiness probe hardening, and deferred fork-copy deletion.
+
+## Releases and branch policy
+
+- `main`: our maintained integration and release branch, including fork fixes.
+- `upstream-main`: an exact mirror of the community's `main`, with no fork commits. Never install from this branch.
+- Changes enter `main` through reviewed pull requests; existing branches and history are retained. Previous published **0.91.0-fork.1** remains available for rollback.
+
+Install the reproducible fork release:
+
+```bash
+pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.2
+```
+
+[GitHub Releases](https://github.com/chenhaoxiang/pi-subagents/releases) include the compiled installable tarball, a provenance manifest, and `SHA256SUMS`. These GitHub releases are not npm publications under the upstream author's namespace. See [release maintenance](docs/releasing.md) for asset installation and future releases.
 
 ## What's new in 0.91
 
@@ -14,9 +34,7 @@ Your agent gets nine small tools in place of 0.90's one large tool and its skill
 
 ## Install
 
-```bash
-pi install npm:pi-subagents
-```
+Prefer the pinned fork release above (`pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.2`) or verified tarball assets from [GitHub Releases](https://github.com/chenhaoxiang/pi-subagents/releases). Do not install `npm:pi-subagents` when you rely on maintained fork features.
 
 That is the only required step. pi-subagents needs Pi 1.2.0 or newer. Background children use the host's SDK: npm Pi keeps its detached Node runner; the official Pi 1.2.0 Linux x64 standalone release loads the same runner through Pi's embedded SDK, without a separate SDK install. See [Standalone background execution](docs/standalone-background.md) for the supported boundary and validation gate.
 

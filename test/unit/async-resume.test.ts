@@ -49,7 +49,7 @@ describe("async resume lookup", () => {
 		}
 	});
 
-	it("says a missing forked session copy was removed by cleanup", () => {
+	it("reports a missing fork copy without asserting age-based deletion", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-async-resume-fork-gone-"));
 		try {
 			const asyncRoot = path.join(root, "runs");
@@ -61,7 +61,7 @@ describe("async resume lookup", () => {
 
 			assert.throws(
 				() => resolveAsyncResumeTarget({ id: "run-fork1" }, { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results") }),
-				/session file does not exist: .*child\.jsonl\. It was a forked child's copy of the parent session; such copies are deleted once nothing has written to them for artifactConfig\.cleanupDays days/,
+				/session file does not exist: .*child\.jsonl\. This was a forked child's copy of the parent session\. The maintained fork does not automatically delete fork copies/,
 			);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });

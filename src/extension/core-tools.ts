@@ -230,7 +230,7 @@ export function coreFronts(options: CoreToolOptions = {}): Front[] {
 		{
 			name: "subagent_status",
 			description: "Show runs and child questions, or one run by id or prefix.",
-			parameters: strict({ id: str(), view: Type.Optional(Type.String({ enum: ["fleet", "transcript", "children", "debug"] })), index, lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })) }),
+			parameters: strict({ id: str(), view: Type.Optional(Type.String({ enum: ["fleet", "transcript", "children", "debug", "reconcile"] })), index, lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })) }),
 			exposure: "direct",
 			call: ({ view, ...rest }) => {
 				if (view === "children") return { ...rest, action: "children.list" };
@@ -238,6 +238,7 @@ export function coreFronts(options: CoreToolOptions = {}): Front[] {
 					if (rest.id === undefined) throw new Error('subagent_status: view "debug" needs id.');
 					return { ...rest, action: "debug.run" };
 				}
+				if (view === "reconcile") return defined({ ...rest, action: "reconcile" });
 				return defined({ ...rest, action: "status", view });
 			},
 		},

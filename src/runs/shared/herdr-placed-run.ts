@@ -132,7 +132,8 @@ export async function reconnectHerdrPiSession<C extends PlacementSockets>(sessio
 			const ready = await waitForReadyBridgeFrame(bridge, 8_000, "Reconnected bridge handshake timed out.", true);
 			const candidate = { ...panes, bridge: { runId: ready.runId, nativeSessionId: ready.nativeSessionId as string | undefined, packageVersion: ready.packageVersion as string | undefined, protocol: ready.protocol, evidenceCursor: ready.evidenceCursor as number | undefined, evidenceFloor: ready.evidenceFloor as number | undefined } };
 			const check = reconcileHerdrReconnect(session.identity, candidate, session.evidenceCursor, host); if (!check.ok) throw new Error(check.reason);
-			unsubscribe = await host.subscribe(connection, check.paneId, (event) => session.owner.observeEvent(event), (error) => { if (!generation.adopted) { generation.lost ??= error; return; } session.owner.markConnectionUnknown(connection); void session.reconnect(); });
+			const live = () => generation.adopted && session.owner.connection === connection && session.owner.identity !== undefined;
+			unsubscribe = await host.subscribe(connection, check.paneId, (event) => { if (live()) session.owner.observeEvent(event); }, (error) => { if (!generation.adopted) { generation.lost ??= error; return; } if (!live()) return; generation.adopted = false; unsubscribe(); if (!session.owner.markConnectionUnknown(connection)) return; void session.reconnect(); });
 			if (generation.lost) throw generation.lost; validated = { connection, unsubscribe, bridgeForward, bridge, candidate: generation }; return candidate;
 		} catch (error) { unsubscribe(); bridge?.close(); await bridgeForward?.close(); await connection.close(); throw error; }
 	}, { attempts: 3, deadlineMs: 15_000, disposed: () => session.placementSnapshot.connection === "closed", host });
@@ -188,5 +189,32 @@ async function startPlacedPiSession<C extends PlacementSockets>(launch: ChildSes
 function createPlacedPiSession(launch: ChildSessionLaunch): Promise<ChildSession> { return launch.machine?.provider === "rex" ? createRexPiSession(launch) : createHerdrPiSession(launch); }
 
 export function createPlacementAwareChildSessionFactory(local: ChildSessionFactory, createRemote: (launch: ChildSessionLaunch) => Promise<ChildSession> = createPlacedPiSession): ChildSessionFactory {
-	const remote = new Map<ChildSession, string | undefined>(); return { async create(launch) { if (!launch.machine) return local.create(launch); serializeHerdrPiLaunch(launch); const child = await createRemote(launch); remote.set(child, launch.parentSessionFile); return child; }, async dispose() { await Promise.allSettled([...remote.keys()].map((child) => child.dispose())); remote.clear(); await local.dispose(); }, async disposeForParent(parentSessionFile) { const matching = [...remote].filter(([, parent]) => parent === parentSessionFile).map(([child]) => child); await Promise.allSettled(matching.map((child) => child.dispose())); for (const child of matching) remote.delete(child); await local.disposeForParent(parentSessionFile); } };
+	const remote = new Map<ChildSession, string | undefined>();
+	const disposeRemote = async (matches: (parent: string | undefined) => boolean) => {
+		const attached = [...remote].filter(([child, parent]) => !child.detached && matches(parent)).map(([child]) => child);
+		await Promise.allSettled(attached.map((child) => child.dispose()));
+		for (const child of attached) remote.delete(child);
+	};
+	return {
+		async create(launch) {
+			if (!launch.machine) return local.create(launch);
+			serializeHerdrPiLaunch(launch);
+			const child = await createRemote(launch);
+			const dispose = child.dispose.bind(child);
+			child.dispose = async () => {
+				await dispose();
+				remote.delete(child);
+			};
+			remote.set(child, launch.parentSessionFile);
+			return child;
+		},
+		async dispose() {
+			await disposeRemote(() => true);
+			await local.dispose();
+		},
+		async disposeForParent(parentSessionFile: string | undefined) {
+			await disposeRemote((parent) => parent === parentSessionFile);
+			await local.disposeForParent(parentSessionFile);
+		},
+	};
 }

@@ -189,11 +189,17 @@ test("chord is required only when the host declares it, and aliased host-first w
 		// An extension-local copy must never satisfy a missing host chord export.
 		writePackage(path.join(extension, "node_modules", chord), chord, "0.85.1", { ".": "./index.mjs", "./context": "./context.mjs" });
 		// Pi 1.2.0+ no longer depends on chord: an undeclared, absent chord is not required.
-		for (const version of ["1.2.0", "2.0.0-test"]) {
+		for (const version of ["1.2.0", "1.2.0-fork.1", "2.0.0"]) {
 			writePackage(host, "@earendil-works/pi-coding-agent", version, hostExports, { dependencies: { "@earendil-works/pi-tui": "^1.2.0" } });
 			const result = resolveHostPeerAliases(host);
 			assert.deepEqual(result.missing, [], version);
 			assert.equal(result.aliases[chord], undefined, version);
+		}
+		// Unknown/prerelease hosts and old chord-era manifests retain the fork fail-closed contract.
+		for (const version of ["0.85.0", "0.85.1", "1.0.0", "1.1.0-fork.1", "1.0.0-beta.1", "1.2.0-beta.1", "2.0.0-test", "0.84.4-test", "unknown"]) {
+			writePackage(host, "@earendil-works/pi-coding-agent", version, hostExports);
+			const result = resolveHostPeerAliases(host);
+			for (const specifier of [chord, `${chord}/context`]) assert.ok(result.missing.includes(specifier), version);
 		}
 		// A host that declares chord (0.85 through 1.1) fails closed when it is missing.
 		for (const field of ["dependencies", "optionalDependencies"]) {
@@ -274,6 +280,7 @@ test("skips the pi-agent-core/node alias when the host package declares no ./nod
 	const packageDir = path.join(root, "node_modules", "@earendil-works", "pi-agent-core");
 	const distDir = path.join(packageDir, "dist");
 	try {
+		fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.0.0" }), "utf-8");
 		fs.mkdirSync(distDir, { recursive: true });
 		fs.writeFileSync(path.join(packageDir, "package.json"), JSON.stringify({
 			name: "@earendil-works/pi-agent-core",
@@ -286,6 +293,10 @@ test("skips the pi-agent-core/node alias when the host package declares no ./nod
 		assert.equal(resolved.aliases["@earendil-works/pi-agent-core"], fs.realpathSync(path.join(distDir, "index.js")));
 		assert.equal(resolved.aliases["@earendil-works/pi-agent-core/node"], undefined);
 		assert.ok(!resolved.missing.includes("@earendil-works/pi-agent-core/node"));
+
+		fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.0.0-beta.1" }), "utf-8");
+		const prerelease = resolveHostPeerAliases(root);
+		assert.ok(prerelease.missing.includes("@earendil-works/pi-agent-core/node"));
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}

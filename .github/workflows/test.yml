@@ -74,7 +74,8 @@ jobs:
           if-no-files-found: ignore
 
   calendar-timezones:
-    runs-on: macos-latest
+    # Keep macOS 26 coverage on the standard Intel pool while arm64 capacity is constrained.
+    runs-on: macos-26-intel
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
@@ -86,7 +87,7 @@ jobs:
         run: node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test test/unit/calendar-schedule.test.ts test/unit/scheduled-runs.test.ts
 
   worktree-cleanup-recovery:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -98,7 +99,7 @@ jobs:
         run: node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test test/unit/worktree-cleanup-plan.test.ts test/unit/worktree-lock.test.ts test/unit/parallel-handoff.test.ts
 
   schedule-claim-contention:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
@@ -193,7 +194,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pi-version: ["1.2.0"]
+        # Retain the fork's existing protected legacy smoke contexts as
+        # compatibility evidence; advertised community support starts at 1.2.0.
+        pi-version: ["0.86.1", "1.0.0", "1.2.0"]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -237,13 +240,23 @@ jobs:
           key: pi-official-${{ steps.release.outputs.sha }}
       - name: Provision the checksum-pinned official binary
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           url="$(node -p 'require("./test/smoke/standalone-release.json").url')"
           sha="$(node -p 'require("./test/smoke/standalone-release.json").archiveSha256')"
           archive="$RUNNER_TEMP/pi-official-archive/release.tar.gz"
           mkdir -p "$RUNNER_TEMP/pi-official" "$RUNNER_TEMP/pi-official-archive"
-          test -f "$archive" || curl --fail --location --retry 3 "$url" --output "$archive"
+          # Both transports fetch the same pinned asset; only transport failure falls back.
+          if ! test -f "$archive"; then
+            if ! curl --fail --location --connect-timeout 30 --max-time 180 --retry 3 --retry-delay 15 --retry-max-time 300 "$url" --output "$archive"; then
+              timeout --kill-after=10s 180s gh release download "v$(node -p 'require("./test/smoke/standalone-release.json").version')" \
+                --repo earendil-works/pi --pattern pi-linux-x64.tar.gz \
+                --output "$RUNNER_TEMP/pi-official-archive/release-api.tar.gz"
+              mv "$RUNNER_TEMP/pi-official-archive/release-api.tar.gz" "$archive"
+            fi
+          fi
           printf '%s  %s\n' "$sha" "$archive" | sha256sum --check -
           tar -xzf "$archive" -C "$RUNNER_TEMP/pi-official"
       - name: Complete isolated official binary matrix

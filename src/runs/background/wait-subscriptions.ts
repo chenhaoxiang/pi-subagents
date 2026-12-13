@@ -21,12 +21,12 @@ import {
 } from "../../shared/types.ts";
 import { currentBootId, currentRecordedPid } from "./boot-id.ts";
 import { currentPidNamespaceScope } from "./pid-namespace.ts";
-import { checkRecordedPidLiveness, isRecordedPid, type RecordedPid } from "./stale-run-reconciler.ts";
+import { checkRecordedPidLiveness, isRecordedPid } from "./stale-run-reconciler.ts";
 import { createClaimFile } from "../../workflows/workflow-resume-claim.ts";
 
-const SUBSCRIPTION_VERSION = 1;
+const OWNED_SUBSCRIPTION_VERSION = 2;
 // Outcomes that report no saved results, so the notice points the parent at the run status instead.
-const STATUS_OUTCOMES = new Set(["timed out", "could not be reconciled", "needs attention", "reconciliation failed"]);
+const STATUS_OUTCOMES = new Set(["wait window expired", "timed out", "could not be reconciled", "needs attention", "reconciliation failed"]);
 const RECONCILE_INTERVAL_MS = 1_000;
 /**
  * How often the subscriptions directory is re-scanned for expired records left
@@ -36,7 +36,7 @@ const RECONCILE_INTERVAL_MS = 1_000;
 const FOREIGN_SWEEP_INTERVAL_MS = 60_000;
 /**
  * How far past expiry a record armed by another session is kept before it is
- * swept. The owning session settles its own expired records with a "timed out"
+ * swept. The owning session settles its own expired records with a "wait window expired"
  * notice on the next restore(), so removing one the moment it expires would take
  * that notice away from a session that simply had not resumed yet. A day is long
  * enough for an ordinary return and short enough to bound the directory.
@@ -50,9 +50,14 @@ export interface ArmWaitSubscriptionInput {
 	timeoutMs: number;
 }
 
+export interface WaitSubscriptionRegistration extends WaitSubscriptionRecord {
+	/** True when an existing live subscription for the same target was reused. */
+	reused: boolean;
+}
+
 export interface WaitSubscriptionManager {
 	start(): void;
-	arm(input: ArmWaitSubscriptionInput): WaitSubscriptionRecord;
+	arm(input: ArmWaitSubscriptionInput): WaitSubscriptionRegistration;
 	restore(): void;
 	reconcile(): void;
 	dispose(): void;
@@ -74,12 +79,12 @@ function isNotFound(error: unknown): boolean {
 function parseRecord(value: unknown): WaitSubscriptionRecord | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const record = value as Partial<WaitSubscriptionRecord>;
-	if (record.version !== SUBSCRIPTION_VERSION
+	if (record.version !== OWNED_SUBSCRIPTION_VERSION
 		|| typeof record.token !== "string"
 		|| !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(record.token)
 		|| typeof record.sessionId !== "string"
-		|| (record.completionOwnerId !== undefined && typeof record.completionOwnerId !== "string")
-		|| (record.completionOwnerProcess !== undefined && !isRecordedPid(record.completionOwnerProcess))
+		|| typeof record.completionOwnerId !== "string" || record.completionOwnerId.length === 0
+		|| !isRecordedPid(record.completionOwnerProcess)
 		|| (record.targetKind !== "async" && record.targetKind !== "foreground")
 		|| typeof record.runId !== "string"
 		|| typeof record.requestedId !== "string"
@@ -115,18 +120,27 @@ function latestClaimGeneration(files: readonly string[], prefix: string): number
 	return latest;
 }
 
-/**
- * Call only after the record file is gone, so a late claimer that wins a freed claim finds no record to bring back.
- * Never throws: a leftover claim cannot bring a removed record back.
- */
-function removeClaimFiles(dir: string, token: string): void {
-	try {
-		for (const file of fs.readdirSync(dir)) {
-			if (file.startsWith(`${token}.claim-`)) fs.rmSync(path.join(dir, file), { force: true });
-		}
-	} catch (error) {
-		if (!isNotFound(error)) console.error(`Failed to remove claims of wait subscription '${token}':`, error);
+/** Call only after the record file is gone, so a late claimer that wins a freed claim finds no record to bring back. */
+function removeClaimFiles(dir: string, tokens: ReadonlySet<string>, files?: readonly string[]): void {
+	if (tokens.size === 0) return;
+	let snapshot: readonly string[];
+	if (files) snapshot = files;
+	else {
+		try { snapshot = fs.readdirSync(dir); }
+		catch (error) { if (isNotFound(error)) return; throw error; }
 	}
+	let failure: { error: unknown } | undefined;
+	for (const file of snapshot) {
+		const separator = file.indexOf(".claim-");
+		if (separator < 0 || !tokens.has(file.slice(0, separator))) continue;
+		try {
+			fs.unlinkSync(path.join(dir, file));
+		} catch (error) {
+			if (!isNotFound(error)) failure ??= { error };
+		}
+	}
+	// Finish the snapshot, then report the first error without retaining an unbounded error list.
+	if (failure) throw failure.error;
 }
 
 export function formatWaitSubscriptions(state: Pick<SubagentState, "waitSubscriptions">, now = Date.now()): string | undefined {
@@ -151,9 +165,14 @@ export function createWaitSubscriptionManager(
 	const subscriptions = state.waitSubscriptions ?? new Map<string, WaitSubscriptionRecord>();
 	state.waitSubscriptions = subscriptions;
 	const unresolvedRestoredForegroundTokens = new Set<string>();
+	const pendingClaimCleanup = new Set<string>();
 	let disposed = false;
 	let interval: ReturnType<typeof setInterval> | undefined;
 	let lastForeignSweepAt = 0;
+	// Two Pi processes can share one session (two tree branches).
+	// The arming process owns the wake while it lives.
+	// Only its death hands the record to whichever process opens the session next,
+	// which wins an exclusive claim on the dead owner and writes itself in as the new owner.
 	const readRecordFile = (filePath: string): WaitSubscriptionRecord | undefined => {
 		try {
 			return parseRecord(JSON.parse(fs.readFileSync(filePath, "utf-8")));
@@ -162,33 +181,40 @@ export function createWaitSubscriptionManager(
 			throw error;
 		}
 	};
-	const isDead = (recorded: RecordedPid | undefined): boolean => recorded !== undefined && checkRecordedPidLiveness(recorded, {
+	const flushClaimCleanup = (files?: readonly string[]) => {
+		if (pendingClaimCleanup.size === 0) return;
+		const tokens = new Set(pendingClaimCleanup);
+		pendingClaimCleanup.clear();
+		try { removeClaimFiles(subscriptionsDir, tokens, files); }
+		catch (error) { console.error("Failed to remove claims of settled wait subscriptions:", error); }
+	};
+	const isDead = (recorded: unknown): boolean => isRecordedPid(recorded) && checkRecordedPidLiveness(recorded, {
 		observedScope: currentPidNamespaceScope(),
 		observedBootId: currentBootId(),
-		kill: options.kill,
+		...(options.kill ? { kill: options.kill } : {}),
 	}) === "dead";
+	// Only a valid claimant proven dead releases its generation. Corruption is unknown, not death.
 	const latestClaimantHolds = (claimPath: string): boolean => {
 		let body: unknown;
 		try {
 			body = JSON.parse(fs.readFileSync(claimPath, "utf-8"));
-		} catch (error) {
-			// Claims are created whole, so a body that does not parse is damage; a claim that cannot be read counts as held.
-			return !(error instanceof SyntaxError);
+		} catch {
+			return true;
 		}
-		const claimant = (body as { process?: unknown } | null)?.process;
-		return isRecordedPid(claimant) && !isDead(claimant);
+		const claimant = body as { ownerId?: unknown; process?: unknown } | null;
+		if (!claimant || typeof claimant !== "object" || typeof claimant.ownerId !== "string" || claimant.ownerId.length === 0 || !isRecordedPid(claimant.process)) return true;
+		return !isDead(claimant.process);
 	};
-	// Two Pi processes can share one session. The arming process owns the wake while it lives;
-	// after it dies, the next process to open the session claims the record and becomes its owner.
 	const claimRecord = (filePath: string, record: WaitSubscriptionRecord): WaitSubscriptionRecord | undefined => {
-		if (!record.completionOwnerId || record.completionOwnerId === state.completionOwnerId) return record;
+		if (record.completionOwnerId === state.completionOwnerId) return record;
 		if (!isDead(record.completionOwnerProcess)) return undefined;
-		if (!state.completionOwnerId) return record;
+		if (!state.completionOwnerId) return undefined;
 		const prefix = claimPrefix(record.token, record.completionOwnerId);
 		const latest = latestClaimGeneration(fs.readdirSync(subscriptionsDir), prefix);
 		if (latest > 0 && latestClaimantHolds(path.join(subscriptionsDir, `${prefix}${latest}`))) return undefined;
 		const claimPath = path.join(subscriptionsDir, `${prefix}${latest + 1}`);
 		if (!createClaimFile(claimPath, { ownerId: state.completionOwnerId, process: currentRecordedPid() })) return undefined;
+		// Any failure from here on releases the claim, so it cannot block the next process.
 		try {
 			// The record may have been settled (and its claims removed) after this process first read it.
 			if (readRecordFile(filePath)?.completionOwnerId !== record.completionOwnerId) {
@@ -230,23 +256,25 @@ export function createWaitSubscriptionManager(
 		lastForeignSweepAt = sweptAt;
 		let files: string[];
 		try {
-			files = fs.readdirSync(subscriptionsDir).filter((file) => file.endsWith(".json"));
+			files = fs.readdirSync(subscriptionsDir);
 		} catch (error) {
 			if (!isNotFound(error)) console.error(`Failed to scan wait subscriptions in '${subscriptionsDir}':`, error);
 			return;
 		}
+		const removedForeign = new Set<string>();
 		for (const file of files) {
+			if (!file.endsWith(".json")) continue;
 			const filePath = path.join(subscriptionsDir, file);
 			let record: WaitSubscriptionRecord | undefined;
 			try {
-				record = readRecordFile(filePath);
+				record = parseRecord(JSON.parse(fs.readFileSync(filePath, "utf-8")));
 			} catch (error) {
 				console.error(`Ignoring invalid wait subscription '${filePath}':`, error);
 				continue;
 			}
 			if (!record || file !== `${record.token}.json`) continue;
 			// The owning session keeps its own expired records so reconcileRecord()
-			// can still settle them with the "timed out" notice callers expect.
+			// can still settle them with the "wait window expired" notice callers expect.
 			if (record.sessionId === state.currentSessionId) continue;
 			if (sweptAt < record.expiresAt + FOREIGN_SWEEP_GRACE_MS) continue;
 			try {
@@ -260,8 +288,11 @@ export function createWaitSubscriptionManager(
 					continue;
 				}
 			}
-			removeClaimFiles(subscriptionsDir, record.token);
+			removedForeign.add(record.token);
 		}
+		try { removeClaimFiles(subscriptionsDir, removedForeign, files); }
+		catch (error) { console.error("Failed to remove claims of expired wait subscriptions:", error); }
+		return files;
 	};
 
 	const remove = (record: WaitSubscriptionRecord): boolean => {
@@ -274,7 +305,8 @@ export function createWaitSubscriptionManager(
 		}
 		subscriptions.delete(record.token);
 		unresolvedRestoredForegroundTokens.delete(record.token);
-		removeClaimFiles(subscriptionsDir, record.token);
+		// The record is already gone; batch its claim cleanup after reconciliation.
+		pendingClaimCleanup.add(record.token);
 		return removed;
 	};
 
@@ -307,7 +339,7 @@ export function createWaitSubscriptionManager(
 	const reconcileRecord = (record: WaitSubscriptionRecord) => {
 		if (record.sessionId !== state.currentSessionId) return;
 		if (now() >= record.expiresAt) {
-			settle(record, "timed out", "The targeted run may still be active; inspect its status before taking follow-up action.");
+			settle(record, "wait window expired", "The targeted run may still be active; inspect its status before taking follow-up action.");
 			return;
 		}
 		if (record.targetKind === "foreground") {
@@ -364,8 +396,8 @@ export function createWaitSubscriptionManager(
 		if (disposed) return;
 		// Before the session check: with no current session every record is
 		// foreign, and expired ones should still be cleaned up.
-		sweepExpiredForeignSubscriptions();
-		if (!state.currentSessionId) return;
+		const scannedFiles = sweepExpiredForeignSubscriptions();
+		if (!state.currentSessionId) { flushClaimCleanup(scannedFiles); return; }
 		for (const record of [...subscriptions.values()]) {
 			try {
 				reconcileRecord(record);
@@ -374,6 +406,7 @@ export function createWaitSubscriptionManager(
 				settle(record, "reconciliation failed", "The targeted run could not be reconciled. Inspect its status before taking follow-up action.");
 			}
 		}
+		flushClaimCleanup(scannedFiles);
 	};
 
 	const wakeChannels = [
@@ -395,12 +428,23 @@ export function createWaitSubscriptionManager(
 		arm(input) {
 			const sessionId = state.currentSessionId;
 			if (!sessionId) throw new Error("A wait subscription requires an active session identity.");
+			if (!state.completionOwnerId) throw new Error("A wait subscription requires a native completion owner identity.");
 			const createdAt = now();
+			// Repeated model calls for the same target must not create one durable
+			// wake record per call. Otherwise every record later emits its own notice.
+			for (const existing of subscriptions.values()) {
+				if (existing.sessionId === sessionId && existing.completionOwnerId === state.completionOwnerId
+					&& existing.targetKind === input.targetKind && existing.runId === input.runId && createdAt < existing.expiresAt) {
+					return { ...existing, reused: true };
+				}
+			}
 			const record: WaitSubscriptionRecord = {
-				version: SUBSCRIPTION_VERSION,
+				// Never promote an existing record in place: an old reader may already hold it.
+				version: OWNED_SUBSCRIPTION_VERSION,
 				token: randomUUID(),
 				sessionId,
-				...(state.completionOwnerId ? { completionOwnerId: state.completionOwnerId, completionOwnerProcess: currentRecordedPid() } : {}),
+				completionOwnerId: state.completionOwnerId,
+				completionOwnerProcess: currentRecordedPid(),
 				targetKind: input.targetKind,
 				runId: input.runId,
 				requestedId: input.requestedId,
@@ -410,7 +454,7 @@ export function createWaitSubscriptionManager(
 			fs.mkdirSync(subscriptionsDir, { recursive: true });
 			writeAtomicJson(subscriptionFile(subscriptionsDir, record.token), record);
 			subscriptions.set(record.token, record);
-			return record;
+			return { ...record, reused: false };
 		},
 		restore() {
 			subscriptions.clear();
@@ -426,20 +470,31 @@ export function createWaitSubscriptionManager(
 				if (isNotFound(error)) return;
 				throw error;
 			}
+
 			for (const file of files) {
-				const filePath = path.join(subscriptionsDir, file);
-				let record: WaitSubscriptionRecord | undefined;
 				try {
+					const filePath = path.join(subscriptionsDir, file);
 					const found = readRecordFile(filePath);
 					if (!found || file !== `${found.token}.json` || found.sessionId !== state.currentSessionId) continue;
-					record = claimRecord(filePath, found);
+					const record = claimRecord(filePath, found);
+					if (record) {
+						subscriptions.set(record.token, record);
+						if (record.targetKind === "foreground" && !state.foregroundRuns?.has(record.runId)) unresolvedRestoredForegroundTokens.add(record.token);
+					}
 				} catch (error) {
-					console.error(`Failed to restore wait subscription '${filePath}':`, error);
-					continue;
+					console.error(`Ignoring invalid wait subscription '${path.join(subscriptionsDir, file)}':`, error);
 				}
-				if (!record) continue;
-				subscriptions.set(record.token, record);
-				if (record.targetKind === "foreground" && !state.foregroundRuns?.has(record.runId)) unresolvedRestoredForegroundTokens.add(record.token);
+			}
+			// Only records admitted by claimRecord above belong to this manager. Keep the
+			// earliest unexpired watch (or the earliest expiry if all have elapsed).
+			const restoredAt = now();
+			const targets = new Set<string>();
+			for (const record of [...subscriptions.values()].sort((a, b) =>
+				Number(a.expiresAt <= restoredAt) - Number(b.expiresAt <= restoredAt) || a.expiresAt - b.expiresAt || a.token.localeCompare(b.token))) {
+				const key = JSON.stringify([record.completionOwnerId, record.targetKind, record.runId]);
+				if (!targets.has(key)) { targets.add(key); continue; }
+				try { remove(record); }
+				catch (error) { console.error('Failed to coalesce restored wait subscription; retaining its record:', error); }
 			}
 			reconcile();
 		},

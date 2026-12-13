@@ -15,6 +15,7 @@ import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.t
 import { SUBAGENT_ASYNC_COMPLETE_EVENT, type IntercomEventBus, type SubagentState, type WaitSubscriptionRecord } from "../../src/shared/types.ts";
 import { recoveryDescriptorPath } from "../../src/runs/shared/run-launch-folder.ts";
 import { writeFileCreatingDir } from "../support/helpers.ts";
+import { currentCompletionOwnerId } from "../../src/shared/completion-owner.ts";
 
 function writeStatus(asyncRoot: string, runId: string, state: string, extra: object = {}): void {
 	const dir = path.join(asyncRoot, runId);
@@ -53,6 +54,7 @@ function makeState(sessionId = "session-a"): SubagentState {
 	return {
 		baseCwd: "",
 		currentSessionId: sessionId,
+		completionOwnerId: currentCompletionOwnerId(),
 		asyncJobs: new Map(),
 		foregroundControls: new Map(),
 		lastForegroundControlId: null,
@@ -139,14 +141,15 @@ function textOf(result: { content: Array<{ type: string; text?: string }> }): st
 }
 
 describe("non-blocking wait subscriptions", () => {
-	it("returns immediately and binds an id prefix to one exact run", async () => {
+	it("returns immediately and binds an id prefix to one exact run without a known native owner", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-wait-subscribe-arm-"));
 		try {
 			const asyncRoot = path.join(root, "runs");
 			writeStatus(asyncRoot, "run-alpha", "running", { sessionId: "session-a", pid: 999_999 });
 			let armed: { targetKind: "async" | "foreground"; runId: string; requestedId: string; timeoutMs: number } | undefined;
-			const result = await waitForSubagents({ id: "run-alph", nonBlocking: true, timeoutMs: 5_000 }, undefined, {
+			const result = await waitForSubagents({ id: "run-alph", nonBlocking: true }, undefined, {
 				state: makeState(),
+				defaultTimeoutMs: 5_000,
 				asyncDirRoot: asyncRoot,
 				resultsDir: path.join(root, "results"),
 				kill: () => true,
@@ -163,6 +166,48 @@ describe("non-blocking wait subscriptions", () => {
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	it("does not arm a root subscription for an ordinary async child", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-wait-native-async-"));
+		try {
+			const asyncRoot = path.join(root, "runs");
+			writeStatus(asyncRoot, "run-native", "running", { sessionId: "session-a", completionOwnerId: currentCompletionOwnerId(), pid: 999_999 });
+			let arms = 0;
+			const result = await waitForSubagents({ id: "run-native", nonBlocking: true }, undefined, {
+				state: makeState(), asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results"),
+				defaultTimeoutMs: 5_000, kill: () => true,
+				subscribe: () => { arms++; return { token: "must-not-arm", expiresAt: 5_000 }; },
+			});
+			assert.equal(result.isError, undefined);
+			assert.match(textOf(result), /already wakes this parent natively/);
+			assert.equal(arms, 0);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a quiet scheduled run on the explicit subscription path", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-wait-quiet-schedule-"));
+		try {
+			const asyncRoot = path.join(root, "runs");
+			writeStatus(asyncRoot, "run-quiet", "running", {
+				sessionId: "session-a", completionOwnerId: currentCompletionOwnerId(), pid: 999_999,
+				scheduleOrigin: { id: "schedule-quiet", quiet: true },
+			});
+			const state = makeState();
+			const wakes: boolean[] = [];
+			const deps = { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results"), subscriptionsDir: path.join(root, "subscriptions"), kill: () => true };
+			const manager = createWaitSubscriptionManager({ events: new TestBus(), sendMessage(_message: unknown, options: { triggerTurn: boolean }) { wakes.push(options.triggerTurn); } } as never, state, deps);
+			try {
+				const result = await waitForSubagents({ id: "run-quiet", nonBlocking: true }, undefined, { ...deps, state, subscribe: manager.arm });
+				assert.equal(result.isError, undefined);
+				assert.equal(state.waitSubscriptions?.size, 1);
+				writeStatus(asyncRoot, "run-quiet", "complete", { sessionId: "session-a", scheduleOrigin: { id: "schedule-quiet", quiet: true } });
+				manager.reconcile();
+				assert.deepEqual(wakes, [true]);
+			} finally { manager.dispose(); }
+		} finally { fs.rmSync(root, { recursive: true, force: true }); }
 	});
 
 	it("rejects non-blocking subscriptions from headless wait calls", async () => {
@@ -222,6 +267,63 @@ describe("non-blocking wait subscriptions", () => {
 		assert.equal(result.isError, undefined);
 		assert.equal(result.details.wait?.reason, "user_input");
 		assert.deepEqual(result.details.wait?.activeRunIds, ["run-live"]);
+	});
+
+	it("reuses one live registration for repeated calls to the same target", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-wait-subscribe-dedupe-"));
+		const subscriptionsDir = path.join(root, "subscriptions");
+		let clock = 1_000;
+		const notices: string[] = [];
+		const manager = createWaitSubscriptionManager({
+			events: new TestBus(),
+			sendMessage(message: { content: string }) { notices.push(message.content); },
+		} as never, makeState(), { subscriptionsDir, now: () => clock });
+		try {
+			const first = manager.arm({ targetKind: "async", runId: "run-dedupe", requestedId: "run-dedupe", timeoutMs: 30_000 });
+			clock += 15_000;
+			const second = manager.arm({ targetKind: "async", runId: "run-dedupe", requestedId: "run-ded", timeoutMs: 60_000 });
+			assert.equal(second.expiresAt, first.expiresAt, "a duplicate cannot renew the original window");
+			assert.equal(second.token, first.token);
+			assert.equal(second.reused, true);
+			assert.equal(fs.readdirSync(subscriptionsDir).filter((file) => file.endsWith(".json")).length, 1);
+			clock = first.expiresAt;
+			manager.reconcile(); manager.reconcile();
+			assert.equal(notices.length, 1);
+			assert.match(notices[0]!, /wait window expired/);
+		} finally {
+			manager.dispose();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("canonicalizes duplicate persisted v2 registrations during restore", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-wait-subscribe-restore-dedupe-"));
+		const subscriptionsDir = path.join(root, "subscriptions");
+		const asyncRoot = path.join(root, "runs");
+		const notices: string[] = [];
+		const pi = { events: new TestBus(), sendMessage(message: { content: string }) { notices.push(message.content); } };
+		try {
+			writeStatus(asyncRoot, "run-persisted-duplicate", "running", { sessionId: "session-a", completionOwnerId: currentCompletionOwnerId(), pid: 999_999 });
+			const first = createWaitSubscriptionManager(pi as never, makeState(), { subscriptionsDir, asyncDirRoot: asyncRoot, now: () => 1_000, kill: () => true });
+			const firstRecord = first.arm({ targetKind: "async", runId: "run-persisted-duplicate", requestedId: "run-persisted-duplicate", timeoutMs: 30_000 });
+			first.dispose();
+			const secondState = makeState();
+			const second = createWaitSubscriptionManager(pi as never, secondState, { subscriptionsDir, asyncDirRoot: asyncRoot, now: () => 2_000, kill: () => true });
+			const secondRecord = second.arm({ targetKind: "async", runId: "run-persisted-duplicate", requestedId: "run-persisted-duplicate", timeoutMs: 60_000 });
+			second.dispose();
+			assert.notEqual(firstRecord.token, secondRecord.token);
+			const restoredState = makeState();
+			const restored = createWaitSubscriptionManager(pi as never, restoredState, { subscriptionsDir, asyncDirRoot: asyncRoot, now: () => 3_000, kill: () => true });
+			try {
+				restored.restore();
+				assert.deepEqual([...restoredState.waitSubscriptions!.keys()], [firstRecord.token]);
+				assert.deepEqual(fs.readdirSync(subscriptionsDir), [firstRecord.token + ".json"]);
+				writeStatus(asyncRoot, "run-persisted-duplicate", "complete", { sessionId: "session-a" });
+				restored.reconcile(); restored.reconcile();
+				assert.equal(notices.length, 1);
+				assert.match(notices[0]!, /completed/);
+			} finally { restored.dispose(); }
+		} finally { fs.rmSync(root, { recursive: true, force: true }); }
 	});
 
 	it("restores durable registrations and wakes on exact completion", () => {
@@ -502,7 +604,7 @@ describe("non-blocking wait subscriptions", () => {
 			clock += 60_000;
 			reloaded.manager.reconcile();
 
-			assert.match(fixture.sent[0] ?? "", /^owner-b: .*timed out/s);
+			assert.match(fixture.sent[0] ?? "", /^owner-b: .*wait window expired/s);
 			assert.deepEqual(fs.readdirSync(fixture.subscriptionsDir), []);
 		} finally {
 			fixture.dispose();
@@ -739,7 +841,7 @@ describe("non-blocking wait subscriptions", () => {
 			manager.arm({ targetKind: "async", runId: "run-timeout", requestedId: "run-timeout", timeoutMs: 100 });
 			now = 1_101;
 			manager.reconcile();
-			assert.match(sent.shift() ?? "", /timed out[\s\S]*Parent action: Check the run status/, "a wait with no saved results points at the run status");
+			assert.match(sent.shift() ?? "", /wait window expired[\s\S]*Parent action: Check the run status/, "a wait with no saved results points at the run status");
 			assert.equal(state.asyncJobs.size, 0);
 			assert.equal(state.waitSubscriptions?.size, 0);
 		} finally {
@@ -947,7 +1049,7 @@ describe("wait subscriptions armed by another session", () => {
 			});
 			try {
 				resumed.restore();
-				assert.match(sent.shift() ?? "", /timed out/, "the owner is still told its wait expired");
+				assert.match(sent.shift() ?? "", /wait window expired/, "the owner is still told its wait expired");
 				assert.deepEqual(subscriptionFiles(subscriptionsDir), []);
 			} finally {
 				resumed.dispose();

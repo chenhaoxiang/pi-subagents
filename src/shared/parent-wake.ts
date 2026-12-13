@@ -1,6 +1,22 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { compactionInProgress } from "./compaction-interruption.ts";
 
+export const PARENT_WAKE_TEXT = "Inspect subagent updates above. Answer pending supervisor requests within your authority. For completed work, read saved results and resume the already-authorized parent task, or report completion. If approval is required, explicitly ask the user. Do not silently yield, rerun completed work, or infer new authorization.";
+
+/**
+ * The current Pi 1.2 SDK runs the normal before_agent_start lifecycle for
+ * sendMessage({ triggerTurn: true }); upstream 0.80 proves this in real-SDK tests.
+ * Older hosts need the user-prompt fallback
+ * below because a custom trigger skipped that lifecycle and lost hook-set context.
+ */
+export function supportsNativeCustomTurns(version: string = VERSION): boolean {
+	const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(version.trim());
+	if (!match) return false;
+	const major = Number(match[1]);
+	const minor = Number(match[2]);
+	const prerelease = match[4];
+	return (major > 1 || (major === 1 && minor >= 2)) && (!prerelease || /^fork\.\d+$/.test(prerelease));
+}
 /** Ends a waking notice that reports results. */
 export const COMPLETION_ACTION = "Read the saved results above and resume the already-authorized parent task, or report completion. If approval is required, explicitly ask the user. Do not silently yield, rerun completed work, or infer new authorization.";
 /** Ends a waking notice that reports a problem or a run state rather than results. */
@@ -21,10 +37,10 @@ const reservations = wakeGlobal[reservationsSymbol] ?? (wakeGlobal[reservationsS
 
 export interface ParentWake {
 	/**
-	 * pi.sendMessage that shares the idle-wake reservation. A turn-triggering message to an idle
-	 * parent starts the run itself: Pi runs before_agent_start for it and emits its message_start.
-	 * Returns true when the message was only appended (held, or another wake is already starting
-	 * the run): Pi emits no extension message_start for it.
+	 * Modern Pi starts an idle parent through the custom-message prompt lifecycle.
+	 * Older hosts need an appended notice plus sendUserMessage because their custom
+	 * trigger skipped before_agent_start (earendil-works/pi#5581).
+	 * Returns true when the message was appended that way: Pi emits no extension message_start for it.
 	 * After userAborted() and until the next run starts, a turn-triggering message is only appended.
 	 * So it is during a manual compaction, which Pi does not guard against a new run; takeDeferredWake() reports it.
 	 */
@@ -41,7 +57,11 @@ export interface ParentWake {
 	sessionShutdown(reason: string | undefined): void;
 }
 
-export function createParentWake(pi: Pick<ExtensionAPI, "sendMessage">, now: () => number = Date.now): ParentWake {
+export function createParentWake(
+	pi: Pick<ExtensionAPI, "sendMessage" | "sendUserMessage">,
+	now: () => number = Date.now,
+	nativeCustomTurns = supportsNativeCustomTurns(),
+): ParentWake {
 	let ctx!: Pick<ExtensionContext, "isIdle">;
 	// Captured at bind: Pi's ctx throws once stale, which it can be by session_shutdown.
 	let session: { manager: object; id: string } | undefined;
@@ -78,9 +98,27 @@ export function createParentWake(pi: Pick<ExtensionAPI, "sendMessage">, now: () 
 				pi.sendMessage(message, { triggerTurn: false });
 				return true;
 			}
-			if (ctx.isIdle()) reservation().sentAt = now();
-			pi.sendMessage(message, options);
-			return false;
+			if (!ctx.isIdle()) {
+				pi.sendMessage(message, options);
+				return false;
+			}
+			if (nativeCustomTurns && !reserved()) {
+				reservation().sentAt = now();
+				try {
+					pi.sendMessage(message, options);
+				} catch (error) {
+					reservation().sentAt = undefined;
+					throw error;
+				}
+				return false;
+			}
+			pi.sendMessage(message, { triggerTurn: false });
+			if (!reserved()) {
+				reservation().sentAt = now();
+				// Steer queues the wake if another prompt starts the run first.
+				pi.sendUserMessage(PARENT_WAKE_TEXT, { deliverAs: "steer" });
+			}
+			return true;
 		},
 		isPending: () => reservation().sentAt !== undefined && (reserved() || !ctx.isIdle()),
 		bindSession(context) {

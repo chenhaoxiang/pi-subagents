@@ -43,6 +43,8 @@ interface ReconcileAsyncRunOptions {
 	staleAlivePidMs?: number;
 	pidNamespaceScope?: () => string | undefined;
 	bootId?: () => string | undefined;
+	/** Replaces the default PID probe for deterministic isolated reconciliation tests. */
+	probe?: (pid: number) => PidLiveness;
 	/**
 	 * This process's completion owner, for an owner-exited workflow repair to adopt so the session that
 	 * reopened it delivers its notice. Only callers whose session owns the run pass it.
@@ -360,6 +362,27 @@ function buildFailedRepair(status: AsyncStatus, asyncDir: string, now: number, r
 	};
 }
 
+function markUnknownRecovery(asyncDir: string, status: AsyncStatus, now: number): AsyncStatus {
+	const recovery = { state: "unknown" as const, action: "reconcile" as const, reason: "runner_liveness_unknown" as const, runId: status.runId };
+	const previous = status.recovery;
+	const firstObservation = previous?.state !== "unknown" || previous.reason !== recovery.reason;
+	const persistedRecovery = firstObservation
+		? { ...recovery, runId: status.runId }
+		: previous;
+	const next = { ...status, recovery: persistedRecovery };
+	if (firstObservation) {
+		writeAtomicJson(path.join(asyncDir, "status.json"), next);
+		appendJsonlBestEffort(path.join(asyncDir, "events.jsonl"), {
+			type: "subagent.run.recovery_unknown",
+			ts: now,
+			runId: status.runId,
+			reason: recovery.reason,
+			nextAction: recovery.action,
+		});
+	}
+	return next;
+}
+
 function writeFailedRepair(asyncDir: string, status: AsyncStatus, resultPath: string, now: number, reason?: string, ownerExited = false, adoptCompletionOwnerId?: string): ReconcileAsyncRunResult {
 	const repair = buildFailedRepair(status, asyncDir, now, reason, ownerExited, adoptCompletionOwnerId);
 	if (repair.result.sessionId) writeAsyncResultFile(resultPath, repair.result);
@@ -534,7 +557,12 @@ export function reconcileAsyncRun(asyncDir: string, options: ReconcileAsyncRunOp
 	const staleAfterMs = options.staleAlivePidMs ?? 24 * 60 * 60 * 1000;
 	const lastUpdate = effectiveStatus.lastUpdate ?? effectiveStatus.startedAt;
 	const observedScope = options.pidNamespaceScope ? options.pidNamespaceScope() : currentPidNamespaceScope();
-	const observation: RecordedPidObservation = { kill: options.kill, observedScope, observedBootId: options.bootId ? options.bootId() : currentBootId() };
+	const observation: RecordedPidObservation = {
+		kill: options.kill,
+		observedScope,
+		observedBootId: options.bootId ? options.bootId() : currentBootId(),
+		...(options.probe ? { probe: options.probe } : {}),
+	};
 	const runnerLiveness = (pid: number): PidLiveness => checkRecordedPidLiveness({ pid, pidNamespaceScope: effectiveStatus.pidNamespaceScope, bootId: effectiveStatus.bootId }, observation);
 	if (status) settleUnobservedRunnerExit(asyncDir, status, observation);
 	if (existingResultPath) {
@@ -588,10 +616,13 @@ export function reconcileAsyncRun(asyncDir: string, options: ReconcileAsyncRunOp
 	}
 
 	const liveness = runnerLiveness(effectiveStatus.pid);
-	if (liveness !== "dead") {
-		if (now - lastUpdate <= staleAfterMs) return { status: status ?? null, repaired: false, resultPath };
-		const probe = liveness === "alive" ? "is still live" : "cannot be probed from this process";
-		const message = `Async runner PID ${effectiveStatus.pid} ${probe}; status has not updated for ${now - lastUpdate}ms, so stale-run reconciliation marked the run failed because PID ownership is unverified.`;
+	if (liveness === "unknown") {
+		const unknownStatus = markUnknownRecovery(asyncDir, effectiveStatus, now);
+		return { status: unknownStatus, repaired: false, resultPath, message: "Runner liveness is unknown; no replacement was launched. Reconcile the original run before resuming." };
+	}
+	if (liveness === "alive") {
+		if (now - lastUpdate <= staleAfterMs) return { status: effectiveStatus, repaired: false, resultPath };
+		const message = `Async runner PID ${effectiveStatus.pid} is still live; status has not updated for ${now - lastUpdate}ms, so stale-run reconciliation marked the run failed because PID ownership is unverified.`;
 		return writeFailedRepair(asyncDir, effectiveStatus, resultPath, now, message);
 	}
 
