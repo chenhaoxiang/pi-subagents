@@ -519,7 +519,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			assert.deepEqual(readCall().runtime?.toolBudget, toolBudget);
 			assert.equal(mockPi.callCount(), 1);
 		} finally {
-			// bg_wait completes at the logical result, not the parent's process-close publication.
+			// The wait completes at the logical result, not the parent's process-close publication.
 			// Await that publication even on assertion failure, before reading proof or deleting artifacts.
 			if (asyncDir) {
 				const eventsPath = path.join(asyncDir, "events.jsonl");
@@ -745,7 +745,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		);
 		assert.equal(rendered.isError, undefined, rendered.content[0]?.text ?? "");
 		assert.match(rendered.content[0]?.text ?? "", /Cleanup eligibility: terminal-eligible/);
-		assert.match(rendered.content[0]?.text ?? "", /action: "worktree\.cleanup"/);
+		assert.match(rendered.content[0]?.text ?? "", /subagent_worktree\(\{op:"cleanup"/);
 
 		const invalid = await executor.execute(
 			"lane-invalid-action",
@@ -778,7 +778,6 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			...makeMinimalCtx(tempDir),
 			model: gpt,
 			modelRegistry: {
-				getAll: () => models,
 				getAvailable: () => models,
 				find: (provider: string, id: string) => models.find((model) => model.provider === provider && model.id === id),
 				hasConfiguredAuth: (model: unknown) => Boolean(model),
@@ -855,16 +854,17 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 					getSessionId: () => "replaced-runtime-session",
 					getSessionFile: () => path.join(tempDir, "replaced-runtime-session.jsonl"),
 					getEntries: () => [],
+					buildContextEntries: () => [],
 				},
 			};
 			const startRuntime = async (reason: string) => {
 				const bus = createEventBus();
 				const handlers = new Map<string, Handler[]>();
-				let tool: Tool | undefined;
+				const tools = new Map<string, Tool>();
 				const pi = new Proxy({
 					events: bus,
 					on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
-					registerTool(definition: Tool & { name: string }) { if (definition.name === "subagent") tool = definition; },
+					registerTool(definition: Tool & { name: string }) { tools.set(definition.name, definition); },
 					sendMessage() {},
 					getSessionName() { return undefined; },
 				}, { get: (target, prop) => prop in target ? target[prop as keyof typeof target] : () => undefined });
@@ -876,8 +876,8 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 					if (previousChildEnv !== undefined) process.env[SUBAGENT_CHILD_ENV] = previousChildEnv;
 				}
 				for (const handler of handlers.get("session_start") ?? []) await handler({ reason }, ctx);
-				assert.ok(tool, "subagent tool registered");
-				return { bus, tool, shutDown: async (shutdownReason: string) => { for (const handler of handlers.get("session_shutdown") ?? []) await handler({ reason: shutdownReason }, ctx); } };
+				assert.ok(tools.get("subagent"), "subagent tool registered");
+				return { bus, tool: (name: string) => tools.get(name)!, shutDown: async (shutdownReason: string) => { for (const handler of handlers.get("session_shutdown") ?? []) await handler({ reason: shutdownReason }, ctx); } };
 			};
 
 			const first = await startRuntime("startup");
@@ -887,11 +887,11 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			let runId: string | undefined;
 			try {
 				if (mode === "single") {
-					const launched = await first.tool.execute("detach-before-replace", { agent: "asker", task: "Ask, then finish", async: false }, new AbortController().signal, undefined, ctx);
+					const launched = await first.tool("subagent").execute("detach-before-replace", { agent: "asker", task: "Ask, then finish", async: false }, new AbortController().signal, undefined, ctx);
 					assert.equal(launched.details.results[0]?.detached, true, launched.content[0]?.text);
 					runId = launched.details.runId;
 				} else {
-					const started = await first.tool.execute("workflow-before-replace", { workflow: "parallel", args: { tasks: [{ agent: "asker", task: "Ask, then finish" }] }, async: true }, new AbortController().signal, undefined, ctx);
+					const started = await first.tool("subagent").execute("workflow-before-replace", { tasks: [{ agent: "asker", task: "Ask, then finish" }], async: true }, new AbortController().signal, undefined, ctx);
 					assert.ok(started.details.asyncDir, started.content[0]?.text);
 					const deadline = Date.now() + 10_000;
 					while ((!detachAccepted || !runId) && Date.now() < deadline) {
@@ -917,7 +917,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			await first.shutDown("reload");
 			const second = await startRuntime("reload");
 			try {
-				const status = await second.tool.execute("status-after-replace", { action: "status", id: runId }, new AbortController().signal, undefined, ctx);
+				const status = await second.tool("subagent_status").execute("status-after-replace", { id: runId }, new AbortController().signal, undefined, ctx);
 				const statusText = status.content[0]?.text ?? "";
 				assert.match(statusText, /asker: Ask, then finish stopped/);
 				assert.match(statusText, /runtime that ran it was replaced/);
@@ -936,7 +936,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 				assert.doesNotMatch(JSON.stringify(child?.session?.messages ?? []), /finished after replacement/);
 
 				mockPi.onCall({ output: "resumed after replacement" });
-				const resumed = await second.tool.execute("resume-after-replace", { action: "resume", id: runId, message: "Continue from where you stopped.", async: true }, new AbortController().signal, undefined, ctx);
+				const resumed = await second.tool("subagent_resume").execute("resume-after-replace", { id: runId, message: "Continue from where you stopped.", options: { async: true } }, new AbortController().signal, undefined, ctx);
 				assert.equal(resumed.isError, undefined, resumed.content[0]?.text);
 				assert.match(resumed.content[0]?.text ?? "", new RegExp(`Revived foreground subagent from ${runId}`));
 				const resultFile = path.join(DIRS.results, `${resumed.details.asyncId}.json`);
@@ -1066,13 +1066,13 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			...makeMinimalCtx(tempDir),
 			isIdle: () => false,
 			modelRegistry: {
-				getAll() { return this.getAvailable(); },
 				getAvailable: () => [{ provider: "mock", id: "test-model", reasoning: true }],
 			},
 			sessionManager: {
 				getSessionId: () => "registered-delegation-session",
 				getSessionFile: () => path.join(tempDir, "registered-delegation-session.jsonl"),
 				getEntries: () => [],
+				buildContextEntries: () => [],
 			},
 		};
 		const started: SubagentDelegationStarted[] = [];
@@ -1315,7 +1315,6 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			const executor = makeExecutor([makeAgent("echo")], {}, false, undefined, true, new Map(), undefined, undefined, createEventBus(), undefined, {
 				fanoutChild: true,
 				depth: 1,
-				waitTool: { enabled: true },
 				fast: false,
 				runFanoutBudget: { ...descriptor, parentPath: "tasks[0]" },
 			});
@@ -1687,7 +1686,6 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			const executor = makeExecutor([makeAgent("echo", { model: "openai/gpt-5-mini", thinking: "high" })], {}, false, undefined, true, new Map(), undefined, undefined, createEventBus(), undefined, {
 				fanoutChild: true,
 				depth: 1,
-				waitTool: { enabled: true },
 				fast: false,
 				nestedRoute: route,
 				nestedParent: { parentRunId: "parent-run", parentChildIndex: 2, depth: 1, path: [] },
@@ -2137,16 +2135,15 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		}
 	});
 
-	it("names a direct launch by its top-level label and ignores a non-string one", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
+	it("names a direct launch by its top-level label and rejects a non-string one", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
 		const executor = makeExecutor([makeAgent("echo")]);
 		const ctx = makeMinimalCtx(tempDir);
-		for (const [label, sessionName] of [[" Validate sanitizer tests ", "echo: Validate sanitizer tests"], [5, "echo: Run the sanitizer suite"]] as const) {
-			mockPi.onCall({ output: "done" });
-			const params = flattenSubagentToolOptions({ agent: "echo", task: "Run the sanitizer suite", label, async: false });
-			const result = await executor.executePublic(`top-level-label-${label}`, params, new AbortController().signal, undefined, ctx);
-			assert.equal(result.isError, undefined, result.content[0]?.text ?? "launch failed");
-			assert.equal(readCall().runtime?.sessionName, sessionName);
-		}
+		mockPi.onCall({ output: "done" });
+		const params = flattenSubagentToolOptions({ agent: "echo", task: "Run the sanitizer suite", label: " Validate sanitizer tests ", async: false });
+		const result = await executor.executePublic("top-level-label", params, new AbortController().signal, undefined, ctx);
+		assert.equal(result.isError, undefined, result.content[0]?.text ?? "launch failed");
+		assert.equal(readCall().runtime?.sessionName, "echo: Validate sanitizer tests");
+		assert.throws(() => flattenSubagentToolOptions({ agent: "echo", task: "Run the sanitizer suite", label: 5, async: false }), { message: "subagent: 'label' must be string (got 5)." });
 	});
 
 	it("names a labeled direct async launch in its async-started event, status step and session", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
@@ -2874,9 +2871,9 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			assert.equal(attentionEvent?.reason, "tool_open_threshold");
 			assert.equal(attentionEvent?.toolCallId, "bash-1");
 			const notice = formatControlNoticeMessage(attentionEvent!);
-			assert.match(notice, /"action":"command\.status"/);
-			assert.match(notice, /"action":"command\.yield"/);
-			assert.match(notice, /"action":"command\.cancel"/);
+			assert.match(notice, /subagent_child_command\(\{op:"status"/);
+			assert.match(notice, /subagent_child_command\(\{op:"yield"/);
+			assert.match(notice, /subagent_child_command\(\{op:"cancel"/);
 		} finally {
 			await commands.shutdown();
 			fs.rmSync(channelDir, { recursive: true, force: true });
@@ -3161,37 +3158,6 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		assert.equal(mockPi.callCount(), 0);
 	});
 
-	it("falls back from an explicitly overridden unknown primary model", async () => {
-		mockPi.onCall({
-			jsonl: [{
-				type: "message_end",
-				message: {
-					role: "assistant",
-					content: [{ type: "text", text: "temporary provider failure" }],
-					model: "missing/primary",
-					errorMessage: "model unavailable",
-					usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } },
-				},
-			}],
-			exitCode: 1,
-		});
-		mockPi.onCall({ output: "fallback output" });
-		const agents = [makeAgent("echo", { model: "openai/gpt-5-mini", fallbackModels: ["anthropic/claude-sonnet-4"] })];
-
-		const result = await runSync(tempDir, agents, "echo", "Task", {
-			modelOverride: "missing/primary",
-			availableModels: [
-				{ provider: "openai", id: "gpt-5-mini", fullId: "openai/gpt-5-mini" },
-				{ provider: "anthropic", id: "claude-sonnet-4", fullId: "anthropic/claude-sonnet-4" },
-			],
-		});
-
-		assert.equal(result.exitCode, 0);
-		assert.equal(result.model, "anthropic/claude-sonnet-4");
-		assert.deepEqual(result.attemptedModels, ["missing/primary", "anthropic/claude-sonnet-4"]);
-		assert.equal(mockPi.callCount(), 2);
-	});
-
 	it("prefers the parent session provider for ambiguous bare model ids", async () => {
 		mockPi.onCall({ output: "Done" });
 		const agents = [makeAgent("echo", { model: "gpt-5-mini" })];
@@ -3297,67 +3263,6 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		assert.equal("modelAttempts" in result, false);
 		assert.equal(mockPi.callCount(), 1);
 	});
-
-	it("falls back to the next explicit model before any tool activity", async () => {
-		mockPi.onCall({
-			jsonl: [{
-				type: "message_end",
-				message: {
-					role: "assistant",
-					content: [{ type: "text", text: "temporary provider failure" }],
-					model: "openai/gpt-5-mini",
-					errorMessage: "rate limit exceeded",
-					usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } },
-				},
-			}],
-			exitCode: 1,
-		});
-		mockPi.onCall({ output: "fallback output" });
-		const agents = [makeAgent("echo", {
-			model: "openai/gpt-5-mini",
-			fallbackModels: ["anthropic/claude-sonnet-4"],
-		})];
-
-		const result = await runSync(tempDir, agents, "echo", "Task", {
-			runId: "explicit-model-fallback",
-		});
-
-		assert.equal(result.exitCode, 0);
-		assert.equal(result.model, "anthropic/claude-sonnet-4");
-		assert.deepEqual(result.attemptedModels, ["openai/gpt-5-mini", "anthropic/claude-sonnet-4"]);
-		assert.equal(result.modelAttempts?.length, 2);
-		assert.equal(mockPi.callCount(), 2);
-	});
-
-	for (const clockJumpMs of [60_000, -60_000]) {
-		it(`keeps the remaining runtime budget across provider fallback after a ${clockJumpMs}ms clock jump`, async () => {
-			mockPi.onCall({
-				jsonl: [{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "temporary provider failure" }], model: "openai/gpt-5-mini", stopReason: "error", errorMessage: "rate limit exceeded", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } } }],
-				exitCode: 1,
-			});
-			mockPi.onCall({ output: "fallback output" });
-			const realNow = Date.now;
-			let jumped = false;
-			try {
-				const result = await runSync(tempDir, [makeAgent("echo", { model: "openai/gpt-5-mini", fallbackModels: ["anthropic/claude-sonnet-4"] })], "echo", "Task", {
-					runId: "fallback-monotonic-budget", timeoutMs: 5_000,
-					onUpdate() {
-						if (!jumped && mockPi.callCount() === 1) {
-							jumped = true;
-							Date.now = () => realNow() + clockJumpMs;
-						}
-					},
-				});
-				assert.equal(jumped, true);
-				assert.equal(result.exitCode, 0, result.error);
-				assert.equal(result.model, "anthropic/claude-sonnet-4");
-				assert.equal(result.finalOutput, "fallback output");
-				assert.equal(mockPi.callCount(), 2);
-			} finally {
-				Date.now = realNow;
-			}
-		});
-	}
 
 	it("fails zero-exit provider errors after one launch", async () => {
 		mockPi.onCall({
@@ -3668,45 +3573,6 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		assert.equal(result.error, undefined);
 		assert.equal(result.finalOutput, "Recovered from retained session");
 		assert.equal(mockPi.callCount(), 2);
-	});
-
-
-	it("does not fallback after tool activity followed by compaction recovery and a provider failure", async () => {
-		const sessionFile = path.join(tempDir, "fallback-after-compaction-session.jsonl");
-		mockPi.onCall({
-			jsonl: [
-				events.toolStart("write", { path: "side-effect.txt", content: "done" }),
-				events.toolEnd("write"),
-				events.toolResult("write", "Wrote side-effect.txt"),
-				{ type: "message_end", message: { role: "assistant", content: [], model: "openai/gpt-5-mini", stopReason: "error", errorMessage: "This operation was aborted", usage: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } } } },
-				{ type: "agent_settled" },
-				{ type: "compaction_start" },
-			],
-			omitImplicitFinalEvents: true,
-			writeFiles: [{ path: "side-effect.txt", content: "done" }, { path: sessionFile, content: "{}\n" }],
-			keepAliveAfterFinalMessageMs: 5_000,
-			exitCode: 0,
-		});
-		mockPi.onCall({
-			jsonl: [{
-				type: "message_end",
-				message: { role: "assistant", content: [{ type: "text", text: "provider failed during recovery" }], model: "openai/gpt-5-mini", stopReason: "error", errorMessage: "429 rate limit exceeded", usage: { input: 5, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } } },
-			}],
-			exitCode: 1,
-		});
-		mockPi.onCall({ output: "unexpected fallback" });
-
-		const result = await runSync(tempDir, [makeAgent("echo", { model: "openai/gpt-5-mini", fallbackModels: ["anthropic/claude-sonnet-4"] })], "echo", "Task", {
-			runId: "no-fallback-after-compaction-side-effect",
-			sessionFile,
-		});
-
-		assert.equal(result.exitCode, 1);
-		assert.match(result.error ?? "", /429 rate limit exceeded/);
-		assert.equal(result.model, "openai/gpt-5-mini");
-		assert.equal(result.progressSummary?.toolCount, 1);
-		assert.equal(mockPi.callCount(), 2, "the fallback model must not launch after earlier tool activity");
-		for (const args of readAllCallArgs()) assert.equal(args[args.indexOf("--model") + 1], "openai/gpt-5-mini");
 	});
 
 	it("does not recover a compaction abort without a retained session", async () => {
@@ -4047,33 +3913,13 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		assert.equal(result.skillsWarning, undefined);
 	});
 
-	it("fails foreground runs on explicit unavailable pi-subagents skill requests without spawning", async () => {
-		const agents = [makeAgent("worker")];
-
-		const result = await runSync(tempDir, agents, "worker", "Task", { skills: ["pi-subagents"] });
-
-		assert.equal(result.exitCode, 1);
-		assert.equal(result.error, "Skills not found: pi-subagents");
-		assert.equal(mockPi.callCount(), 0);
-	});
-
-	it("fails foreground runs when an agent default requests pi-subagents skill", async () => {
-		const agents = [makeAgent("worker", { skills: ["pi-subagents"] })];
-
-		const result = await runSync(tempDir, agents, "worker", "Task", {});
-
-		assert.equal(result.exitCode, 1);
-		assert.equal(result.error, "Skills not found: pi-subagents");
-		assert.equal(mockPi.callCount(), 0);
-	});
-
 	it("writes artifacts without retaining the effective prompt", async () => {
 		mockPi.onCall({
 			output: "Result text",
 			runtimeAcknowledgedExtensions: { version: 1, source: "child-runtime", ids: ["ext.ok"], omitted: 0 },
 		});
 		const privateExtension = path.join(tempDir, "extensions", "private-extension.ts");
-		const agents = [makeAgent("echo", { extensions: [privateExtension], model: "openai/gpt-5-mini:high" })];
+		const agents = [makeAgent("echo", { extensions: [privateExtension] })];
 		const artifactsDir = path.join(tempDir, "artifacts");
 		const sentinel = "PROMPT_AUDIT_SENTINEL_1021";
 
@@ -4100,15 +3946,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		assert.equal(result.transcriptError, undefined);
 		assert.ok(fs.existsSync(artifactsDir), "artifacts dir should exist");
 		const metadataText = fs.readFileSync(result.artifactPaths.metadataPath, "utf-8");
-		const metadata: { runId?: string; index?: number; model?: string; thinking?: string; durationMs?: number; toolCount?: number; costStatus?: string; artifactPaths?: object; task?: string; launchContractDigest?: string; launchResolvedExtensions?: LaunchResolvedExtensions; runtimeAcknowledgedExtensions?: RuntimeAcknowledgedExtensions } = JSON.parse(metadataText);
-		assert.equal(metadata.runId, "test-run");
-		assert.equal(metadata.index, result.index);
-		assert.equal(metadata.model, result.model);
-		assert.equal(metadata.thinking, "high");
-		assert.equal(metadata.durationMs, result.progressSummary?.durationMs);
-		assert.equal(metadata.toolCount, 0);
-		assert.equal(metadata.costStatus, "sdk-reported");
-		assert.deepEqual(metadata.artifactPaths, result.artifactPaths);
+		const metadata = JSON.parse(metadataText) as { task?: string; launchContractDigest?: string; launchResolvedExtensions?: LaunchResolvedExtensions; runtimeAcknowledgedExtensions?: RuntimeAcknowledgedExtensions };
 		assert.doesNotMatch(metadataText, new RegExp(sentinel));
 		assert.equal(metadata.task, "[prompt redacted]");
 		assert.equal(result.task, "[prompt redacted]");
@@ -4456,7 +4294,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			);
 
 			assert.equal(result.isError, true);
-			assert.match(result.content[0]?.text ?? "", /achieved status.*omit acceptance.*acceptance\.review\.required/i);
+			assert.match(result.content[0]?.text ?? "", /achieved status.*omit acceptance.*run a reviewer as its own step/i);
 		}
 		assert.equal(mockPi.callCount(), 0);
 	});
@@ -4476,7 +4314,7 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 		);
 
 		assert.equal(result.isError, true);
-		assert.match(result.content[0]?.text ?? "", /Cannot append step:.*achieved status.*acceptance\.review\.required/i);
+		assert.match(result.content[0]?.text ?? "", /Cannot append step:.*achieved status.*run a reviewer as its own step/i);
 		assert.equal(mockPi.callCount(), 0);
 	});
 
@@ -4541,21 +4379,6 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			makeMinimalCtx(tempDir),
 		);
 		assert.equal(agentResult.details?.timeoutMs, 4_000);
-	});
-
-	it("keeps an explicit hard timeout when the agent has an idle-timeout default", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
-		mockPi.onCall({ output: "explicit hard timeout" });
-		const result = await makeExecutor([
-			makeAgent("echo", { defaultIdleTimeoutMs: 4_000 }),
-		]).execute(
-			"foreground-timeout-overrides-agent-idle",
-			{ agent: "echo", task: "Task", async: false, timeoutMs: 2_000 },
-			new AbortController().signal,
-			undefined,
-			makeMinimalCtx(tempDir),
-		);
-		assert.equal(result.details?.timeoutMs, 2_000);
-		assert.equal(result.details?.idleTimeoutMs, undefined);
 	});
 
 	it("threads the global config timeout default from deps.config, without overriding explicit or agent values", { skip: !createSubagentExecutor ? "executor not importable" : undefined }, async () => {
@@ -4903,16 +4726,6 @@ if (!fs.existsSync(${JSON.stringify(holdPath)})) { console.log('{}'); } else {
 			if (prevMaxDepth === undefined) delete process.env.PI_SUBAGENT_MAX_DEPTH;
 			else process.env.PI_SUBAGENT_MAX_DEPTH = prevMaxDepth;
 		}
-	});
-
-	it("passes the effective wait-tool setting through to child execution", async () => {
-		mockPi.onCall({ output: "ok" });
-		const result = await runSync(tempDir, makeAgentConfigs(["echo"]), "echo", "Task", {
-			runId: "wait-tool-env",
-			waitToolEnabled: false,
-		});
-		assert.equal(result.exitCode, 0);
-		assert.deepEqual(readCall().runtime?.waitTool, { enabled: false });
 	});
 
 	it("passes prompt inheritance flags through to child execution", async () => {

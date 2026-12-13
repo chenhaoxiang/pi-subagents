@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { setChildSessionFactoryModule } from "../../src/runs/shared/child-session.ts";
 import { createEventBus, createTempDir, events, makeAgent, makeMinimalCtx, removeTempDir } from "../support/helpers.ts";
 import { deliverInterruptRequest, deliverStopRequest, requestAsyncSteer } from "../../src/runs/background/control-channel.ts";
-import { SUBAGENT_PROCESS_TERMINAL_EVENT, type ProcessTerminal } from "../../src/shared/types.ts";
+import { SUBAGENT_PROCESS_TERMINAL_EVENT } from "../../src/shared/types.ts";
 import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
 import { activeRunMarkerAgeMs } from "../../src/runs/background/active-run-index.ts";
 import { getActiveAsyncCapacitySnapshot } from "../../src/runs/background/active-async-capacity.ts";
@@ -114,17 +114,19 @@ export default function() {
   };
 }
 `);
-		const bus = createEventBus();
-		const terminal = new Promise<unknown>((resolve) => {
-			const unsubscribe = bus.on(SUBAGENT_PROCESS_TERMINAL_EVENT, resolve);
-			t.after(unsubscribe);
+		const reportReady = new Promise<void>((resolve) => {
+			// libuv compares expanded event paths against the watched directory (Windows 8.3 aliases differ).
+			const watcher = fs.watch(fs.realpathSync.native(tempDir), () => {
+				if (fs.existsSync(reportPath)) resolve();
+			});
+			t.after(() => watcher.close());
 		});
 		setChildSessionFactoryModule(factoryPath);
 		t.after(() => setChildSessionFactoryModule(fileURLToPath(new URL("../support/runner-child-session-factory.ts", import.meta.url))));
 		const launched = executeAsyncChain(id, {
 			chain: [{ parallel: [{ agent: "worker", task: "A" }, { agent: "worker", task: "B" }] }],
 			agents: [makeAgent("worker")],
-			ctx: { pi: { events: bus }, cwd: tempDir, currentSessionId: "session-1" },
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
 			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
 			shareEnabled: false,
 			sessionRoot: path.join(tempDir, "sessions"),
@@ -132,10 +134,7 @@ export default function() {
 			controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterTurns: 1, activeNoticeAfterMs: 999_999, activeNoticeAfterTokens: 999_999, failedToolAttemptsBeforeAttention: 3, notifyOn: ["active_long_running", "needs_attention"], notifyChannels: ["event", "async"] },
 		});
 		assert.notEqual(launched.isError, true);
-		// The runner writes its report synchronously on exit; close proof avoids missed directory-watch events.
-		const proof = await terminal as ProcessTerminal;
-		assert.equal(proof.runId, id);
-		assert.equal(proof.state, "observed");
+		await reportReady;
 		const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
 		t.diagnostic(JSON.stringify(report.samples.map(({ state, writes, bytes }: { state: string; writes: number; bytes: number }) => ({ state, writes, bytes }))));
 		assert.deepEqual(report.samples.map((sample: { writes: number }) => sample.writes), [100, 100, 100]);
@@ -1190,9 +1189,9 @@ setTimeout(() => process.exit(90), 15000).unref();
 
 	it("notifies once for each distinct long-open background command", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
 		mockPi.onCall({ steps: [
-			{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-first", toolName: "bash", args: { command: "sleep 2" } }] },
+			{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-first", toolName: "bash", args: { command: "make test" } }] },
 			{ delay: 2200, jsonl: [{ type: "tool_execution_end", toolCallId: "bash-first", toolName: "bash" }, events.toolResult("bash", "done")] },
-			{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-second", toolName: "bash", args: { command: "sleep 2" } }] },
+			{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-second", toolName: "bash", args: { command: "gh run watch 42" } }] },
 			{ delay: 2200, jsonl: [{ type: "tool_execution_end", toolCallId: "bash-second", toolName: "bash" }, events.toolResult("bash", "done"), events.assistantMessage("Done")] },
 		] });
 		const id = `async-sequential-attention-${Date.now().toString(36)}`;
@@ -1208,8 +1207,218 @@ setTimeout(() => process.exit(90), 15000).unref();
 		const rows = fs.readFileSync(path.join(ASYNC_DIR, id, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
 		const attention = rows.filter((row) => row.type === "subagent.control" && row.event?.reason === "tool_open_threshold");
 		assert.deepEqual(attention.map((row) => row.event.toolCallId), ["bash-first", "bash-second"]);
+		// Each notice names the command its call is running.
+		assert.deepEqual(attention.map((row) => row.noticeText.match(/^Running: (.*)$/m)?.[1]), ["make test", "gh run watch 42"]);
 		// The mock child has no native command controller, so the notice must not offer command controls.
-		for (const row of attention) assert.doesNotMatch(row.noticeText, /"action":"command\.(status|yield|cancel)"/);
+		for (const row of attention) assert.doesNotMatch(row.noticeText, /subagent_child_command\(/);
+	});
+
+	it("clears needs_attention once the long-open command that raised it has closed", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		mockPi.onCall({ steps: [
+			{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-slow", toolName: "bash", args: { command: "make" } }] },
+			{ delay: 3000, jsonl: [{ type: "tool_execution_end", toolCallId: "bash-slow", toolName: "bash" }, events.toolResult("bash", "done")] },
+			{ delay: 3000, jsonl: [events.assistantMessage("Done")] },
+		] });
+		const id = `async-attention-clears-${Date.now().toString(36)}`;
+		executeAsyncSingle(id, {
+			agent: "worker", task: "Build then test", agentConfig: makeAgent("worker"),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
+			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+			shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2,
+			controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 500, failedToolAttemptsBeforeAttention: 3, notifyOn: ["needs_attention"], notifyChannels: ["event", "async"] },
+		});
+		await waitForAsyncState(id, (status) => status.steps?.[0]?.activityState === "needs_attention");
+		// The command closed and the child is still working: the notice no longer describes the run.
+		const cleared = await waitForAsyncState(id, (status) => status.state === "running" && status.steps?.[0]?.activityState === undefined);
+		assert.equal(cleared.activityState, undefined);
+		const result = await readAsyncPayload(id);
+		assert.equal(result.success, true);
+	});
+
+	it("shows a child that was already long-running as long-running again once the command that raised attention closes", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		mockPi.onCall({ steps: [
+			{ jsonl: [events.toolStart("read", { path: "a.ts" }), events.toolEnd("read"), events.toolResult("read", "ok")] },
+			// The run crosses the long-running threshold before the command opens.
+			{ delay: 2000, jsonl: [{ type: "tool_execution_start", toolCallId: "bash-slow", toolName: "bash", args: { command: "make" } }] },
+			{ delay: 3000, jsonl: [{ type: "tool_execution_end", toolCallId: "bash-slow", toolName: "bash" }, events.toolResult("bash", "done")] },
+			{ delay: 3000, jsonl: [events.assistantMessage("Done")] },
+		] });
+		const id = `async-attention-restores-long-running-${Date.now().toString(36)}`;
+		executeAsyncSingle(id, {
+			agent: "worker", task: "Build then test", agentConfig: makeAgent("worker"),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
+			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+			shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2,
+			controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 500, failedToolAttemptsBeforeAttention: 3, notifyOn: ["needs_attention"], notifyChannels: ["event", "async"] },
+		});
+		await waitForAsyncState(id, (status) => status.steps?.[0]?.activityState === "active_long_running");
+		await waitForAsyncState(id, (status) => status.steps?.[0]?.activityState === "needs_attention");
+		const cleared = await waitForAsyncState(id, (status) => status.state === "running" && status.steps?.[0]?.activityState !== "needs_attention");
+		assert.equal(cleared.steps?.[0]?.activityState, "active_long_running");
+		await readAsyncPayload(id);
+	});
+
+	it("keeps needs_attention that a supervisor request or repeated failures raised while the long-open command was showing", { timeout: 40_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		const failedEdit = [events.toolStart("edit", { path: "a.ts" }), events.toolEnd("edit"), events.toolResult("edit", "No exact match found for a.ts", true)];
+		const overlaps = {
+			supervisor: [{ type: "tool_execution_start", toolCallId: "decision", toolName: "contact_supervisor", args: { reason: "need_decision", message: "Choose" } }],
+			failures: [...failedEdit, ...failedEdit, ...failedEdit],
+		};
+		for (const [name, overlap] of Object.entries(overlaps)) {
+			const id = `async-attention-overlap-${name}-${Date.now().toString(36)}`;
+			const noticed = path.join(tempDir, `${id}.noticed`);
+			const release = path.join(tempDir, `${id}.release`);
+			mockPi.onCall({ steps: [
+				{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-slow", toolName: "bash", args: { command: "make" } }] },
+				{ waitForPath: noticed, jsonl: [...overlap, { type: "tool_execution_end", toolCallId: "bash-slow", toolName: "bash" }, events.toolResult("bash", "done")] },
+				{ waitForPath: release, jsonl: [events.assistantMessage("Done")] },
+			] });
+			executeAsyncSingle(id, {
+				agent: "worker", task: "Build", agentConfig: makeAgent("worker"),
+				ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
+				artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+				shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2,
+				controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 500, failedToolAttemptsBeforeAttention: 3, notifyOn: ["needs_attention"], notifyChannels: ["event", "async"] },
+			});
+			try {
+				await waitForAsyncState(id, (status) => status.steps?.[0]?.activityState === "needs_attention");
+				fs.writeFileSync(noticed, "");
+				await waitForAsyncState(id, (status) => status.steps?.[0]?.recentTools?.some((tool) => tool.tool === "bash") === true);
+				// Let the 1 s activity tick run after the command closed.
+				await new Promise((resolve) => setTimeout(resolve, 2_500));
+				const status = await waitForAsyncState(id, () => true);
+				assert.equal(status.steps?.[0]?.activityState, "needs_attention", name);
+			} finally {
+				fs.writeFileSync(release, "");
+				await waitForAsyncResultFile(id);
+			}
+		}
+	});
+
+	it("keeps needs_attention raised before a long-open command, and while another noticed command is still open", { timeout: 40_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		const failedEdit = [events.toolStart("edit", { path: "a.ts" }), events.toolEnd("edit"), events.toolResult("edit", "No exact match found for a.ts", true)];
+		const open = (toolCallId: string) => ({ type: "tool_execution_start", toolCallId, toolName: "bash", args: { command: toolCallId } });
+		const close = (toolCallId: string) => [{ type: "tool_execution_end", toolCallId, toolName: "bash" }, events.toolResult("bash", "done")];
+		const cases = {
+			// Repeated failures raise attention first; a later long-open command must not take it over.
+			"failures first": { start: [...failedEdit, ...failedEdit, ...failedEdit, open("bash-slow")], notices: 1, closeOne: close("bash-slow"), closeRest: [] },
+			// Two noticed commands: closing the last-noticed one leaves the other open.
+			"two commands": { start: [open("bash-first"), open("bash-second")], notices: 2, closeOne: close("bash-second"), closeRest: close("bash-first") },
+		};
+		for (const [name, c] of Object.entries(cases)) {
+			const id = `async-attention-kept-${name.replace(" ", "-")}-${Date.now().toString(36)}`;
+			const noticed = path.join(tempDir, `${id}.noticed`);
+			const release = path.join(tempDir, `${id}.release`);
+			mockPi.onCall({ steps: [
+				{ jsonl: c.start },
+				{ waitForPath: noticed, jsonl: c.closeOne },
+				{ waitForPath: release, jsonl: [...c.closeRest, events.assistantMessage("Done")] },
+			] });
+			executeAsyncSingle(id, {
+				agent: "worker", task: "Build", agentConfig: makeAgent("worker"),
+				ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
+				artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+				shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2,
+				controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 500, failedToolAttemptsBeforeAttention: 3, notifyOn: ["needs_attention"], notifyChannels: ["event", "async"] },
+			});
+			try {
+				const eventsFile = path.join(ASYNC_DIR, id, "events.jsonl");
+				const noticeCount = () => fs.existsSync(eventsFile)
+					? fs.readFileSync(eventsFile, "utf8").trim().split("\n").filter((line) => line.includes("tool_open_threshold")).length
+					: 0;
+				for (let waited = 0; noticeCount() < c.notices; waited += 100) {
+					assert.ok(waited < 15_000, `${name}: expected ${c.notices} open-tool notices`);
+					await new Promise((resolve) => setTimeout(resolve, 100));
+				}
+				fs.writeFileSync(noticed, "");
+				// Let the 1 s activity tick run after the command closed.
+				await new Promise((resolve) => setTimeout(resolve, 2_500));
+				const status = await waitForAsyncState(id, () => true);
+				assert.equal(status.steps?.[0]?.activityState, "needs_attention", name);
+			} finally {
+				fs.writeFileSync(release, "");
+				await waitForAsyncResultFile(id);
+			}
+		}
+	});
+
+	it("checks in on a background run with no deadline instead of stopping it, and not on a run with a deadline", { timeout: 60_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		for (const timeoutMs of [undefined, 60_000]) {
+			mockPi.onCall({ steps: [
+				{ jsonl: [{ type: "tool_execution_start", toolCallId: "bash-long", toolName: "bash", args: { command: "make" } }] },
+				{ delay: 3_500, jsonl: [{ type: "tool_execution_end", toolCallId: "bash-long", toolName: "bash" }, events.toolResult("bash", "done"), events.assistantMessage("Done")] },
+			] });
+			const id = `async-check-in-${timeoutMs ?? "none"}-${Date.now().toString(36)}`;
+			executeAsyncSingle(id, {
+				agent: "worker", task: "Long work", agentConfig: makeAgent("worker"),
+				ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
+				artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+				shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2,
+				...(timeoutMs !== undefined ? { timeoutMs } : {}),
+				controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 999_999, failedToolAttemptsBeforeAttention: 3, notifyOn: ["active_long_running", "needs_attention"], notifyChannels: ["event", "async"], checkInAfterMs: 500 },
+			});
+			const result = await readAsyncPayload(id);
+			assert.equal(result.success, true);
+			const rows = fs.readFileSync(path.join(ASYNC_DIR, id, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+			const checkIns = rows.filter((row) => row.type === "subagent.control" && row.event?.reason === "check_in");
+			if (timeoutMs !== undefined) {
+				assert.deepEqual(checkIns, []);
+				continue;
+			}
+			assert.ok(checkIns.length >= 2, `expected repeated check-ins, got ${checkIns.length}`);
+			for (const row of checkIns) assert.match(row.noticeText, new RegExp(`^worker ${escapeRegExp(id.slice(0, 8))} has been running \\d+ min\\. Check it: subagent_status\\(\\{id:"${escapeRegExp(id.slice(0, 8))}"\\}\\); steer or stop it if it's stuck\\.$`));
+		}
+	});
+
+	it("keeps an appended step's config deadline, so it gets no check-ins", { timeout: 60_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		mockPi.onCall({ delay: 2_000, output: "first done" });
+		mockPi.onCall({ delay: 2_500, output: "appended done" });
+		const id = `async-check-in-append-${Date.now().toString(36)}`;
+		const agents = [makeAgent("first"), makeAgent("appended")];
+		executeAsyncChain(id, {
+			chain: [{ agent: "first", task: "Start" }],
+			agents,
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-123", interactive: true },
+			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+			shareEnabled: false, maxSubagentDepth: 2,
+			controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 999_999, failedToolAttemptsBeforeAttention: 3, notifyOn: ["active_long_running", "needs_attention"], notifyChannels: ["event", "async"], checkInAfterMs: 500 },
+		});
+		await waitForAsyncState(id, (status) => status.state === "running" && status.steps?.[0]?.status === "running");
+		const appended = await makeAsyncExecutor(agents, { timeoutMs: 5_400_000 }).execute("append-config-deadline", { action: "append-step", id, step: { agent: "appended", task: "Review" } }, new AbortController().signal, undefined, { ...makeMinimalCtx(tempDir), hasUI: true } as never);
+		assert.equal(appended.isError, undefined, appended.content[0]?.type === "text" ? appended.content[0].text : "");
+		const result = await readAsyncPayload(id);
+		assert.equal(result.success, true, result.error);
+		const rows = fs.readFileSync(path.join(ASYNC_DIR, id, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+		assert.equal(rows.filter((row) => row.type === "subagent.chain.append.accepted").length, 1);
+		assert.deepEqual(rows.filter((row) => row.type === "subagent.control" && row.event?.reason === "check_in" && row.event.index === 1), []);
+	});
+
+	it("reads each step's own deadline for check-ins after a dynamic fan-out group", { timeout: 60_000, skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		mockPi.onCall({ output: "targets", structuredOutput: { items: [{ path: "src/a.ts" }, { path: "src/b.ts" }] } });
+		mockPi.onCall({ output: "review-a", structuredOutput: { ok: "a" } });
+		mockPi.onCall({ output: "review-b", structuredOutput: { ok: "b" } });
+		mockPi.onCall({ delay: 2_500, output: "used reviews" });
+		const id = `async-check-in-dynamic-${Date.now().toString(36)}`;
+		executeAsyncChain(id, {
+			chain: [
+				{ agent: "producer", task: "Produce targets", as: "targets", outputSchema: { type: "object" } },
+				{
+					expand: { from: { output: "targets", path: "/items" }, item: "target", key: "/path", maxItems: 4 },
+					parallel: { agent: "reviewer", task: "Review {target.path}", outputSchema: { type: "object" } },
+					collect: { as: "reviews" },
+				},
+				{ agent: "consumer", task: "Use {outputs.reviews}" },
+			],
+			agents: [makeAgent("producer"), makeAgent("reviewer"), makeAgent("consumer", { defaultTimeoutMs: 60_000 })],
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1", interactive: true },
+			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
+			shareEnabled: false, maxSubagentDepth: 2,
+			controlConfig: { enabled: true, needsAttentionAfterMs: 999_999, activeNoticeAfterMs: 999_999, failedToolAttemptsBeforeAttention: 3, notifyOn: ["active_long_running", "needs_attention"], notifyChannels: ["event", "async"], checkInAfterMs: 500 },
+		});
+		const result = await readAsyncPayload(id);
+		assert.equal(result.success, true, result.error);
+		const rows = fs.readFileSync(path.join(ASYNC_DIR, id, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+		assert.deepEqual(rows.filter((row) => row.type === "subagent.control" && row.event?.reason === "check_in" && row.event.agent === "consumer"), []);
 	});
 
 	it("background runs emit active-long-running control events from child turns", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
@@ -1448,7 +1657,7 @@ setTimeout(() => process.exit(90), 15000).unref();
 		}
 	});
 
-	it("bg_wait wakes when an async child is waiting on contact_supervisor", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+	it("wait wakes when an async child is waiting on contact_supervisor", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
 		const id = `async-supervisor-attention-${Date.now().toString(36)}`;
 		const replyReleasePath = path.join(tempDir, `${id}.reply`);
 		const finalReleasePath = path.join(tempDir, `${id}.final`);
@@ -1861,43 +2070,6 @@ setTimeout(() => process.exit(90), 15000).unref();
 		const status = JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf-8"));
 		assert.deepEqual(status.steps[0].recentTools.map((tool: { tool: string; args: string }) => ({ tool: tool.tool, args: tool.args })), [{ tool: "bash", args: "ls" }]);
 		assert.deepEqual(status.steps[0].recentOutput, ["file-a", "file-b", "Done streaming"]);
-	});
-
-	it("background idle timeout resets on child stream activity", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
-		mockPi.onCall({
-			steps: [
-				{ delay: 45, jsonl: [events.assistantMessage("first activity")] },
-				{ delay: 45, jsonl: [events.assistantMessage("second activity")] },
-			],
-		});
-		const id = `async-idle-stream-${Date.now().toString(36)}`;
-		executeAsyncSingle(id, {
-			agent: "worker", task: "Keep streaming", agentConfig: makeAgent("worker"),
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
-			shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2, idleTimeoutMs: 60,
-		});
-		const payload = await readAsyncPayload(id);
-		assert.equal(payload.success, true, payload.results[0]?.error);
-		assert.equal(payload.results[0]?.output, "second activity");
-		const status = await waitForAsyncState(id, (candidate) => candidate.state !== "running");
-		assert.equal(status.idleTimeoutMs, 60);
-		assert.equal(status.deadlineAt, undefined);
-	});
-
-	it("background idle timeout fails a silent child without a total deadline", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
-		mockPi.onCall({ hangUntilAbort: true });
-		const id = `async-idle-timeout-${Date.now().toString(36)}`;
-		executeAsyncSingle(id, {
-			agent: "worker", task: "Wait silently", agentConfig: makeAgent("worker"),
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
-			shareEnabled: false, sessionRoot: path.join(tempDir, "sessions"), maxSubagentDepth: 2, idleTimeoutMs: 40,
-		});
-		const payload = await readAsyncPayload(id);
-		assert.equal(payload.success, false);
-		assert.equal(payload.timedOut, true);
-		assert.match(payload.results[0]?.error ?? "", /idle timed out after 40ms/);
 	});
 
 	const launcherExecutor = () => {

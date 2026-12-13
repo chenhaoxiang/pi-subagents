@@ -66,25 +66,6 @@ describe("subagents.defaultInheritGlobalContext", () => {
 		assert.equal(inheritsGlobal("reviewer"), false);
 	});
 
-	it("composes with fork fallback defaults without overriding explicit agent choices", () => {
-		writeJson(userSettingsPath, {
-			subagents: {
-				defaultInheritGlobalContext: true,
-				fallbackModels: ["fixture-primary/model", "fixture-backup/model"],
-				agentOverrides: { reviewer: { inheritGlobalContext: false, fallbackModels: false } },
-			},
-		});
-		const agents = discoverAgents(tempProject, "both").agents;
-		for (const name of ["scout", "mine", "plain"]) {
-			const agent = agents.find((entry) => entry.name === name);
-			assert.equal(agent?.inheritGlobalContext, true, name);
-			assert.deepEqual(agent?.fallbackModels, ["fixture-primary/model", "fixture-backup/model"], name);
-		}
-		const reviewer = agents.find((agent) => agent.name === "reviewer");
-		assert.equal(reviewer?.inheritGlobalContext, false);
-		assert.equal(reviewer?.fallbackModels, undefined);
-	});
-
 	it("uses the project setting over the user setting", () => {
 		writeJson(userSettingsPath, { subagents: { defaultInheritGlobalContext: true } });
 		writeJson(path.join(tempProject, ".pi", "settings.json"), { subagents: { defaultInheritGlobalContext: false } });

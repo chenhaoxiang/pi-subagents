@@ -392,7 +392,7 @@ describe("scripted workflow runtime", () => {
 
 		for (const path of ["/tmp/x.json", "./wf.js", "~/flows/review.mjs"]) {
 			const [error] = validateWorkflowScript(` ${path}\n`).errors;
-			assert.ok(error?.message.endsWith(`. The script looks like a file path ('${path}'): options.script takes the script's source text; pass a script file as workflow: "${path}".`), path);
+			assert.ok(error?.message.endsWith(`. The script looks like a file path ('${path}'): script takes the script's source text; pass a script file as subagent_workflow({file:${JSON.stringify(path)}}).`), path);
 			assert.equal(error?.line, 1, path);
 		}
 		assert.match(validateWorkflowScript("/[/.test(args.text);").errors[0]!.message, /^Unterminated regular expression/);
@@ -629,22 +629,48 @@ describe("scripted workflow runtime", () => {
 		assert.deepEqual(validateWorkflowScript(script, { maxSubagentSpawnsPerRun: 6 }), { ok: true, errors: [] });
 	});
 
-	it("checks literal child agent names that resolve from the workflow cwd and scope", () => {
-		const known = new Set(["worker", "reviewer"]);
+	it("checks literal child agent names where launch resolves them", () => {
+		const known = new Map([
+			[".|both", new Set(["worker", "reviewer", "placed-agent"])],
+			["/elsewhere/other|both", new Set(["remote-only"])],
+			[".|project", new Set(["project-only"])],
+		]);
+		const lookups: Array<[name: string, cwd: string | undefined, agentScope: string | undefined]> = [];
+		const agentNameError = (name: string, child: { cwd?: string; agentScope?: string }) => {
+			lookups.push([name, child.cwd, child.agentScope]);
+			return known.get(`${child.cwd ?? "."}|${child.agentScope ?? "both"}`)?.has(name) ? undefined : `Unknown agent '${name}'.`;
+		};
 		const result = validateWorkflowScript([
 			`const scan = await runs.run("scan", { agent: "worker", task: "Scan" });`,
 			`await runs.all([{ key: "review", agent: "reviwer", task: scan.output }]);`,
 			`await runs.lanes([{ key: "lane", stages: [{ key: "write", agent: "wroker", task: "Write" }, { key: "fix", resume: "previous", task: "Fix" }] }]);`,
-			`await runs.run("elsewhere", { agent: "remote-only", cwd: "../other", task: "Scan" });`,
+			`await runs.run("elsewhere", { agent: "remote-only", cwd: "/elsewhere/other", task: "Scan" });`,
+			`await runs.run("elsewhere-typo", { agent: "remote-onlx", cwd: "/elsewhere/other", agentScope: "project", task: "Scan" });`,
+			`await runs.run("relative", { agent: "missing", cwd: "../other", task: "Scan" });`,
+			`await runs.run("placed", { agent: "placed-agent", cwd: "/on/its/machine", machine: "remote", task: "Scan" });`,
 			`await runs.run("scoped", { agent: "project-only", agentScope: "project", task: "Scan" });`,
 			`await runs.run("spread", { agent: "missing", ...overrides });`,
+			`await runs.run("runtime-cwd", { agent: "missing", cwd: selectedDir, task: "Scan" });`,
+			`await runs.run("runtime-scope", { agent: "missing", agentScope: selectedScope, task: "Scan" });`,
 			`await runs.lanes([{ key: "replaced", stages: [{ key: "write", agent: "missing", task: "Write" }], ...laneOverrides }]);`,
 			`return runs.run("dynamic", { agent: selectedAgent, task: "Scan" });`,
-		].join("\n"), { agentNameError: (name) => known.has(name) ? undefined : `Unknown agent '${name}'.` });
+		].join("\n"), { agentNameError });
 		assert.equal(result.ok, false);
 		assert.deepEqual(result.errors.map(({ kind, message, line }) => ({ kind, message, line })), [
 			{ kind: "agent", message: "runs.all item: Unknown agent 'reviwer'.", line: 2 },
 			{ kind: "agent", message: "runs.lanes stage: Unknown agent 'wroker'.", line: 3 },
+			{ kind: "agent", message: "runs.run: Unknown agent 'remote-onlx'.", line: 5 },
+		]);
+		// A child with its own literal absolute cwd or agentScope is looked up there; a placed child keeps the workflow
+		// cwd; a relative cwd resolves differently per launch path, so it stays with launch-time resolution.
+		assert.deepEqual(lookups, [
+			["worker", undefined, undefined],
+			["reviwer", undefined, undefined],
+			["wroker", undefined, undefined],
+			["remote-only", "/elsewhere/other", undefined],
+			["remote-onlx", "/elsewhere/other", "project"],
+			["placed-agent", undefined, undefined],
+			["project-only", undefined, "project"],
 		]);
 		assert.deepEqual(validateWorkflowScript(`const runs = { run: (key) => key };\nreturn runs.run("local", { agent: "missing" });`, { agentNameError: () => "Unknown agent." }), { ok: true, errors: [] });
 	});
@@ -3210,7 +3236,7 @@ describe("scripted workflow runtime", () => {
 			}),
 			(error: unknown) => error instanceof WorkflowScriptError
 				&& error.message.includes("'first', 'second'")
-				&& error.partial.children.length === 0,
+				&& error.partial.children.map((child) => `${child.key}:${child.stopped}`).join() === "first:true,second:true",
 		);
 	});
 
@@ -4096,66 +4122,6 @@ describe("scripted workflow drain", () => {
 		assert.deepEqual(launched, ["a"]);
 		assert.equal(drainedCalls, 1);
 	});
-
-	for (const requestDrain of [true, false]) {
-		it(requestDrain ? "keeps a setup-abort result without auto-resuming after a drain" : "auto-resumes a setup-abort result when no drain was requested", async () => {
-			const controller = new AbortController();
-			let registered: ((onDrained: () => void) => number) | undefined;
-			let markStarted!: () => void;
-			let releaseFirst!: () => void;
-			const firstStarted = new Promise<void>((resolve) => { markStarted = resolve; });
-			const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
-			const launches: Array<{ key: string; resume: unknown; signalAborted: boolean }> = [];
-			let firstSignal: AbortSignal | undefined;
-			let drainedCalls = 0;
-			const firstResult: WorkflowScriptChildResult = {
-				key: "owned", ok: false, runId: "first", error: "This operation was aborted", output: "", artifactPaths: [],
-				results: [{ error: "This operation was aborted", usage: { input: 0, output: 0 } }],
-			};
-			const secondResult: WorkflowScriptChildResult = { key: "owned", ok: true, runId: "second", output: "recovered", artifactPaths: [] };
-			const workflow = runWorkflowScript({
-				script: `return await runs.run("owned", { agent: "worker", task: "synthetic" });`,
-				signal: controller.signal,
-				timeoutMs: 5_000,
-				registerDrain: (fn) => { registered = fn; },
-				async status(key) { return { key, ok: true, output: "unused", artifactPaths: [] }; },
-				async launch(key, params, signal) {
-					launches.push({ key, resume: params.resume ?? null, signalAborted: signal.aborted });
-					if (launches.length === 1) {
-						firstSignal = signal;
-						markStarted();
-						await firstHeld;
-						return firstResult;
-					}
-					return secondResult;
-				},
-			});
-			await firstStarted;
-			assert.ok(registered);
-			if (requestDrain) {
-				assert.equal(registered(() => { drainedCalls += 1; controller.abort(new Error("drained")); }), 1);
-				assert.equal(drainedCalls, 0, "drain must wait for the started attempt");
-			}
-			assert.equal(firstSignal?.aborted, false, "the started attempt finishes naturally");
-			releaseFirst();
-			if (requestDrain) {
-				await assert.rejects(workflow, (error: unknown) => {
-					assert.ok(drainedError(error));
-					assert.deepEqual(error.partial.children, [firstResult], "keep the first failure and its zero-usage evidence");
-					assert.equal(error.partial.trace.some((entry) => entry.phase === "auto-resume"), false);
-					return true;
-				});
-				assert.deepEqual(launches, [{ key: "owned", resume: null, signalAborted: false }]);
-				assert.equal(drainedCalls, 1);
-			} else {
-				const result = await workflow;
-				assert.deepEqual(launches, [{ key: "owned", resume: null, signalAborted: false }, { key: "owned", resume: "first", signalAborted: false }]);
-				assert.deepEqual(result.children, [{ ...secondResult, continuation: { runIds: ["first", "second"] } }]);
-				assert.equal(drainedCalls, 0);
-			}
-			assert.equal(registered, undefined, "workflow close unregisters drain");
-		});
-	}
 
 	it("stops a child queued behind the concurrency limit at once", async () => {
 		let releaseA!: () => void;

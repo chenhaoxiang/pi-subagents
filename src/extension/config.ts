@@ -14,7 +14,13 @@ import { validateDisabledFeatures } from "../shared/disabled-features.ts";
 
 // Explicit route identity, worktree, checkpoint, and tool-surface policies must not be silently
 // discarded and replaced by the built-in defaults after validation fails.
-const FAIL_CLOSED_CONFIG_KEYS = ["worktreeProvider", "worktreeBranchPrefix", "modelResponseAliases", "modelExclusions", "checkpointBeforeDeadlineMs", "disabledFeatures", "scheduledRuns", "toolActivation", "toolExposure", "authorityPolicy", "permissions", "toolBudget", "runnerLaunchers", "globalConcurrencyLimit"];
+const FAIL_CLOSED_CONFIG_KEYS = ["worktreeProvider", "worktreeBranchPrefix", "modelResponseAliases", "modelExclusions", "checkpointBeforeDeadlineMs", "disabledFeatures", "scheduledRuns", "authorityPolicy", "permissions", "toolBudget", "runnerLaunchers", "globalConcurrencyLimit"];
+
+const REMOVED_CONFIG_KEYS: Record<string, string> = {
+	toolActivation: "subagent and the subagent_* tools are fixed: the core ones are always declared, the rare ones load through tool search; remove the key",
+	toolDescriptionMode: "the subagent tool descriptions are fixed; remove the key",
+	waitTool: "waiting is subagent_wait; remove the key",
+};
 
 const ARTIFACT_DIR_PREFERENCES = new Set<ArtifactDirPreference>(["project", "session", "temp"]);
 const FLEET_KEYBINDING_ACTION_SET = new Set<string>(FLEET_KEYBINDING_ACTIONS);
@@ -115,6 +121,25 @@ function validateRunnerLaunchersConfig(value: unknown): void {
 	}
 }
 
+function validateSessionSwitchConfig(value: unknown): void {
+	if (value === undefined) return;
+	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("config.sessionSwitch must be a JSON object");
+	const config = value as Record<string, unknown>;
+	for (const key of Object.keys(config)) {
+		if (key !== "promptTimeoutMs" && key !== "timeoutAnswer") throw new Error(`config.sessionSwitch.${key} is not supported`);
+	}
+	if (config.timeoutAnswer !== undefined && config.timeoutAnswer !== "take" && config.timeoutAnswer !== "leave" && config.timeoutAnswer !== "stay") {
+		throw new Error('config.sessionSwitch.timeoutAnswer must be "take", "leave", or "stay"');
+	}
+	if (config.promptTimeoutMs !== undefined
+		&& (typeof config.promptTimeoutMs !== "number"
+			|| !Number.isInteger(config.promptTimeoutMs)
+			|| config.promptTimeoutMs < 0
+			|| config.promptTimeoutMs > 2_147_483_647)) {
+		throw new Error("config.sessionSwitch.promptTimeoutMs must be a non-negative integer no larger than 2147483647");
+	}
+}
+
 function validateOrcaProgressTabsConfig(value: unknown): void {
 	if (value === undefined) return;
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("config.orcaProgressTabs must be a JSON object");
@@ -147,6 +172,9 @@ function validateMainWindowRendererConfig(value: unknown): void {
 }
 
 function validateConfig(config: Record<string, unknown>): void {
+	for (const [key, replacement] of Object.entries(REMOVED_CONFIG_KEYS)) {
+		if (Object.hasOwn(config, key)) throw new Error(`config.${key} was removed: ${replacement}.`);
+	}
 	if (config.worktree !== undefined && typeof config.worktree !== "boolean") {
 		throw new Error("config.worktree must be a boolean");
 	}
@@ -221,12 +249,6 @@ function validateConfig(config: Record<string, unknown>): void {
 	if (config.autoResume !== undefined && typeof config.autoResume !== "boolean") {
 		throw new Error("config.autoResume must be a boolean");
 	}
-	if (config.toolActivation !== undefined && config.toolActivation !== "auto" && config.toolActivation !== "dynamic" && config.toolActivation !== "eager") {
-		throw new Error('config.toolActivation must be "auto", "dynamic", or "eager"');
-	}
-	if (config.toolExposure !== undefined && config.toolExposure !== "direct" && config.toolExposure !== "deferred") {
-		throw new Error('config.toolExposure must be "direct" or "deferred"');
-	}
 	validateMissionStoreConfig(config.missions);
 	validateAuthorityPolicy(config.authorityPolicy);
 	validatePermissionConfig(config.permissions);
@@ -235,6 +257,7 @@ function validateConfig(config: Record<string, unknown>): void {
 	validateFleetKeybindingsConfig(config.fleetKeybindings);
 	validateArtifactConfig(config.artifactConfig);
 	validateCapacityConfig(config.capacity);
+	validateSessionSwitchConfig(config.sessionSwitch);
 	if (config.modelExclusions !== undefined) throw new Error("config.modelExclusions was removed; model failures are no longer persisted or used for automatic switching");
 	validateModelResponseAliases(config.modelResponseAliases);
 	validateMainWindowRendererConfig(config.mainWindowRenderer);
@@ -288,7 +311,7 @@ export function loadConfig({ strict = false }: { strict?: boolean } = {}): Exten
 		if (error instanceof PrunedForkConfigError) throw error;
 		try {
 			const raw = JSON.parse(fs.readFileSync(configPath, "utf-8")) as unknown;
-			if (raw && typeof raw === "object" && !Array.isArray(raw) && FAIL_CLOSED_CONFIG_KEYS.some((key) => Object.hasOwn(raw, key))) throw error;
+			if (raw && typeof raw === "object" && !Array.isArray(raw) && [...FAIL_CLOSED_CONFIG_KEYS, ...Object.keys(REMOVED_CONFIG_KEYS)].some((key) => Object.hasOwn(raw, key))) throw error;
 		} catch (readError) {
 			if (readError === error) throw error;
 		}

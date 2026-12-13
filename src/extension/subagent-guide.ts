@@ -81,14 +81,14 @@ function parseSections(topic: string, lines: string[]): GuideSection[] {
 
 function tableOfContents(topic: string, sections: GuideSection[]): string {
 	const rows = sections.map((section) => `${"  ".repeat(section.level - 2)}${section.address} — ${section.title}`);
-	return `Sections of guide topic '${topic}'. Read one with {action:"guide",options:{topic:"<section address>"}}:\n${rows.join("\n")}`;
+	return `Sections of guide topic '${topic}'. Read one with /subagents-guide <section address>:\n${rows.join("\n")}`;
 }
 
 function sectionText(lines: string[], section: GuideSection): string {
 	const text = lines.slice(section.start, section.end).join("\n").trim();
 	if (text.length <= SUBAGENT_GUIDE_SECTION_MAX_CHARS || !section.children.length) return text;
 	const intro = lines.slice(section.start, section.children[0]!.start).join("\n").trim();
-	return `${intro}\n\nSubsections (read one with {action:"guide",options:{topic:"<address>"}}):\n${section.children.map((child) => `${child.address} — ${child.title}`).join("\n")}`;
+	return `${intro}\n\nSubsections (read one with /subagents-guide <address>):\n${section.children.map((child) => `${child.address} — ${child.title}`).join("\n")}`;
 }
 
 function readGuideFiles(topic: string, files: string[], root: string): string[] {
@@ -103,24 +103,29 @@ function readGuideFiles(topic: string, files: string[], root: string): string[] 
 
 /** Docs-backed topics return their intro and table of contents; `topic/section` returns one section. */
 export function readSubagentGuide(topic = "overview", root = packageRoot): string {
+	return readSubagentGuideTopic(topic, root).text;
+}
+
+export function readSubagentGuideTopic(topic = "overview", root = packageRoot): { text: string } {
 	const separator = topic.indexOf("/");
 	const name = separator === -1 ? topic : topic.slice(0, separator);
 	const sectioned = isGuideTopic(name) && name !== "overview" && name !== "council";
 	if (!isGuideTopic(name) || (separator !== -1 && !sectioned)) {
-		return `Unknown subagents guide topic '${topic}'. Valid topics: ${SUBAGENT_GUIDE_TOPICS.join(", ")}. No files were changed.`;
+		return { text: `Unknown subagents guide topic '${topic}'. Valid topics: ${SUBAGENT_GUIDE_TOPICS.join(", ")}. No files were changed.` };
 	}
 	if (!sectioned) {
 		const files = name === "overview" ? ["README.md"] : COUNCIL_FILES;
 		const contents = readGuideFiles(name, files, root);
-		return files.length === 1 ? contents[0]! : contents.map((content, index) => `<!-- ${files[index]} -->\n\n${content}`).join("\n\n");
+		const text = files.length === 1 ? contents[0]! : contents.map((content, index) => `<!-- ${files[index]} -->\n\n${content}`).join("\n\n");
+		return { text };
 	}
 	const lines = readGuideFiles(name, [path.join("docs", `${name}.md`)], root)[0]!.split("\n");
 	const sections = parseSections(name, lines);
 	if (separator === -1) {
 		const intro = lines.slice(0, sections[0]?.start ?? lines.length).join("\n").trim();
-		return `${intro}\n\n${tableOfContents(name, sections)}`;
+		return { text: `${intro}\n\n${tableOfContents(name, sections)}` };
 	}
 	const section = sections.find((candidate) => candidate.address === topic);
-	if (!section) return `Unknown section '${topic}'. No files were changed.\n\n${tableOfContents(name, sections)}`;
-	return sectionText(lines, section);
+	if (!section) return { text: `Unknown section '${topic}'. No files were changed.\n\n${tableOfContents(name, sections)}` };
+	return { text: sectionText(lines, section) };
 }

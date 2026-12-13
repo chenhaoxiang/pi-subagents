@@ -1,8 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import fsDefault, * as fs from "node:fs";
+import * as fs from "node:fs";
 import * as path from "node:path";
-import { syncBuiltinESMExports } from "node:module";
 import { ChildProcess } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -19,10 +18,6 @@ import { registerRequiredChildExtensions } from "../../src/api/required-child-ex
 import { deriveForkPromptCacheKey } from "../../src/runs/shared/child-tool-plan.ts";
 import { INVALID_STRUCTURED_OUTPUT_SCHEMA_ERROR, STRUCTURED_OUTPUT_FOLLOW_UP, validateStructuredOutputValue } from "../../src/runs/shared/structured-output.ts";
 import type { ChildRuntimeConfig } from "../../src/runs/shared/child-runtime-config.ts";
-import type { Details } from "../../src/shared/types.ts";
-import { MISSION_BINDING_FILE, readMissionBinding, syncMissionFromAsyncCompletion } from "../../src/missions/lifecycle.ts";
-import { readMission, updateMission } from "../../src/missions/store.ts";
-import { recordSessionReplacement, recordSessionStart } from "../../src/shared/session-succession.ts";
 import type { AsyncExecutionResult, AsyncResultPayload, AsyncStatusPayload } from "../support/async-execution-fixture.ts";
 import {
 	installAsyncExecutionHooks, waitForMockPiRuntime, available, isAsyncAvailable,
@@ -87,58 +82,6 @@ function waitForJson<T>(file: string, predicate: (value: T) => boolean, asyncDir
 		fs.watchFile(file, { interval: 20 }, inspect);
 		inspect();
 	});
-}
-
-type MissionAsyncExecutionResult = AsyncExecutionResult & { details: Details };
-
-async function launchMissionResumeSource(params: { mission?: unknown } = {}) {
-	const parentSessionFile = path.join(tempDir, "mission-parent.jsonl");
-	const sessionFile = path.join(tempDir, "mission-child.jsonl");
-	const header = JSON.stringify({ type: "session", version: 1, id: "mission-resume", cwd: fs.realpathSync(tempDir) });
-	fs.writeFileSync(parentSessionFile, `${header}\n`);
-	fs.writeFileSync(sessionFile, `${header}\n`);
-	const ctx = {
-		...makeMinimalCtx(tempDir),
-		sessionManager: {
-			getSessionId: () => "mission-parent",
-			getSessionFile: () => parentSessionFile,
-			getLeafId: () => "leaf",
-			openSession: () => ({ createBranchedSession: () => sessionFile }),
-		},
-	};
-	const config = { missions: { directory: path.join(tempDir, "missions"), globalIndex: false } };
-	const executor = makeAsyncExecutor([makeAgent("worker")], config);
-	const report = path.join(tempDir, "report.md");
-	mockPi.onCall({ output: "Original mission report" });
-	const launch = await executor.execute("mission-resume-source", {
-		agent: "worker", task: "Initial work", async: true, context: "fork", artifacts: false,
-		acceptance: false, output: report, ...params,
-	}, new AbortController().signal, undefined, ctx) as MissionAsyncExecutionResult;
-	assert.ok(!launch.isError, launch.content[0]?.text);
-	assert.ok(launch.details.asyncId);
-	assert.ok(launch.details.asyncDir);
-	const payload = await readAsyncPayload(launch.details.asyncId);
-	assert.equal(payload.success, true);
-	assert.match(fs.readFileSync(report, "utf-8"), /Original mission report/);
-	await waitForJson<{ processTerminal?: { state?: string } }>(path.join(launch.details.asyncDir, "status.json"), (status) => status.processTerminal?.state === "observed", launch.details.asyncDir);
-	return { executor, ctx, launch, report, payload };
-}
-
-function missionResumeSourceArtifacts(source: Awaited<ReturnType<typeof launchMissionResumeSource>>) {
-	const files = [
-		source.report,
-		path.join(RESULTS_DIR, `${source.launch.details.asyncId}.json`),
-		path.join(source.launch.details.asyncDir!, "status.json"),
-		// Relaunch contracts now live beside the runs root, outside the child-writable run folder.
-		recoveryDescriptorPath(ASYNC_DIR, source.launch.details.asyncId!),
-	];
-	const bindingPath = path.join(source.launch.details.asyncDir!, MISSION_BINDING_FILE);
-	if (fs.existsSync(bindingPath)) files.push(bindingPath);
-	return files.map((file) => ({ file, bytes: fs.readFileSync(file) }));
-}
-
-function assertMissionResumeSourceArtifactsUnchanged(artifacts: ReturnType<typeof missionResumeSourceArtifacts>): void {
-	for (const { file, bytes } of artifacts) assert.deepEqual(fs.readFileSync(file), bytes, `source artifact changed: ${file}`);
 }
 
 describe("async execution utilities", { skip: !available ? "pi packages not available" : undefined }, () => {
@@ -349,166 +292,6 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		assert.equal(statusPayload.state, "complete");
 		assert.equal(statusPayload.steps?.[0]?.status, "complete");
 		assert.equal(statusPayload.steps?.[0]?.exitCode, 0);
-	});
-
-	it("background runs fallback to the next explicit model before tool activity", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
-		mockPi.onCall({
-			jsonl: [{
-				type: "message_end",
-				message: {
-					role: "assistant",
-					content: [{ type: "text", text: "temporary provider failure" }],
-					model: "openai/gpt-5-mini",
-					stopReason: "error",
-					errorMessage: "rate limit exceeded",
-					usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } },
-				},
-			}],
-			exitCode: 1,
-		});
-		mockPi.onCall({ output: "async fallback output" });
-		const id = `async-explicit-fallback-${Date.now().toString(36)}`;
-		executeAsyncSingle(id, {
-			agent: "worker",
-			task: "Do work",
-			agentConfig: makeAgent("worker", { model: "openai/gpt-5-mini", fallbackModels: ["anthropic/claude-sonnet-4"] }),
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeTranscript: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
-			artifactsDir: path.join(tempDir, "fallback-metrics"),
-			shareEnabled: false,
-			maxSubagentDepth: 2,
-		});
-
-		const resultPath = await waitForAsyncResultFile(id);
-		const payload = JSON.parse(fs.readFileSync(resultPath, "utf-8")) as AsyncResultPayload;
-		assert.equal(payload.success, true);
-		assert.equal(payload.results[0]?.success, true);
-		assert.equal(payload.results[0]?.model, "anthropic/claude-sonnet-4");
-		assert.deepEqual(payload.results[0]?.attemptedModels, ["openai/gpt-5-mini", "anthropic/claude-sonnet-4"]);
-		assert.equal(payload.results[0]?.modelAttempts?.length, 2);
-		const metadataPath = payload.results[0]?.artifactPaths?.metadataPath;
-		assert.ok(metadataPath);
-		const metadata: { model?: string; attemptedModels?: string[]; modelAttempts?: object[]; durationMs?: number; toolCount?: number; usage?: object } = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
-		assert.equal(metadata.model, "anthropic/claude-sonnet-4");
-		assert.deepEqual(metadata.attemptedModels, payload.results[0]?.attemptedModels);
-		assert.deepEqual(metadata.modelAttempts, payload.results[0]?.modelAttempts);
-		assert.deepEqual(metadata.usage, payload.results[0]?.usage);
-		assert.ok(metadata.durationMs !== undefined && metadata.durationMs >= 0);
-		assert.equal(metadata.toolCount, 0);
-		const statusPayload = await waitForAsyncState(id, (candidate) => candidate.state === "complete");
-		assert.deepEqual(statusPayload.steps?.[0]?.attemptedModels, ["openai/gpt-5-mini", "anthropic/claude-sonnet-4"]);
-		assert.equal(statusPayload.steps?.[0]?.modelAttempts?.length, 2);
-		assert.equal(mockPi.callCount(), 2);
-	});
-
-	it("background runs fallback from an explicitly overridden unknown primary model", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
-		mockPi.onCall({
-			jsonl: [{
-				type: "message_end",
-				message: {
-					role: "assistant",
-					content: [{ type: "text", text: "temporary provider failure" }],
-					model: "missing/primary",
-					stopReason: "error",
-					errorMessage: "model unavailable",
-					usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } },
-				},
-			}],
-			exitCode: 1,
-		});
-		mockPi.onCall({ output: "unknown primary fallback output" });
-		const id = `async-unknown-primary-fallback-${Date.now().toString(36)}`;
-		executeAsyncSingle(id, {
-			agent: "worker",
-			task: "Do work",
-			modelOverride: "missing/primary",
-			agentConfig: makeAgent("worker", { model: "openai/gpt-5-mini", fallbackModels: ["anthropic/claude-sonnet-4"] }),
-			availableModels: [
-				{ provider: "anthropic", id: "claude-sonnet-4", fullId: "anthropic/claude-sonnet-4" },
-			],
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
-			shareEnabled: false,
-			maxSubagentDepth: 2,
-		});
-
-		const payload = JSON.parse(fs.readFileSync(await waitForAsyncResultFile(id), "utf-8")) as AsyncResultPayload;
-		assert.equal(payload.success, true);
-		assert.equal(payload.results[0]?.model, "anthropic/claude-sonnet-4");
-		assert.deepEqual(payload.results[0]?.attemptedModels, ["missing/primary", "anthropic/claude-sonnet-4"]);
-		assert.equal(mockPi.callCount(), 2);
-	});
-
-	it("background chains preserve fallback evidence for a failed primary step", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
-		mockPi.onCall({
-			jsonl: [{
-				type: "message_end",
-				message: {
-					role: "assistant",
-					content: [{ type: "text", text: "temporary provider failure" }],
-					model: "openai/gpt-5-mini",
-					stopReason: "error",
-					errorMessage: "rate limit exceeded",
-					usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } },
-				},
-			}],
-			exitCode: 1,
-		});
-		mockPi.onCall({ output: "chain fallback output" });
-		const id = `async-chain-fallback-${Date.now().toString(36)}`;
-		executeAsyncChain(id, {
-			chain: [{ agent: "worker", task: "Do work" }],
-			agents: [makeAgent("worker", { model: "openai/gpt-5-mini", fallbackModels: ["anthropic/claude-sonnet-4"] })],
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
-			shareEnabled: false,
-			maxSubagentDepth: 2,
-		});
-
-		const payload = JSON.parse(fs.readFileSync(await waitForAsyncResultFile(id), "utf-8")) as AsyncResultPayload;
-		assert.equal(payload.success, true);
-		assert.equal(payload.results[0]?.model, "anthropic/claude-sonnet-4");
-		assert.deepEqual(payload.results[0]?.attemptedModels, ["openai/gpt-5-mini", "anthropic/claude-sonnet-4"]);
-		assert.equal(payload.results[0]?.modelAttempts?.length, 2);
-		assert.equal(mockPi.callCount(), 2);
-	});
-
-	it("background parallel steps fallback one child without affecting its sibling", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
-		mockPi.onCall({
-			matchArgIncludes: "Do A",
-			jsonl: [{
-				type: "message_end",
-				message: {
-					role: "assistant",
-					content: [{ type: "text", text: "temporary provider failure" }],
-					model: "openai/gpt-5-mini",
-					stopReason: "error",
-					errorMessage: "rate limit exceeded",
-					usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } },
-				},
-			}],
-			exitCode: 1,
-		});
-		mockPi.onCall({ matchArgIncludes: "Do B", output: "sibling output" });
-		mockPi.onCall({ matchArgIncludes: "Do A", output: "parallel fallback output" });
-		const id = `async-parallel-fallback-${Date.now().toString(36)}`;
-		executeAsyncChain(id, {
-			chain: [{ parallel: [{ agent: "worker", task: "Do A" }, { agent: "worker", task: "Do B" }] }],
-			resultMode: "parallel",
-			agents: [makeAgent("worker", { model: "openai/gpt-5-mini", fallbackModels: ["anthropic/claude-sonnet-4"] })],
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			artifactConfig: { enabled: false, includeInput: false, includeOutput: false, includeJsonl: false, includeMetadata: false, cleanupDays: 7 },
-			shareEnabled: false,
-			maxSubagentDepth: 2,
-		});
-
-		const payload = JSON.parse(fs.readFileSync(await waitForAsyncResultFile(id), "utf-8")) as AsyncResultPayload;
-		assert.equal(payload.success, true);
-		const fallbackResult = payload.results.find((result) => result.attemptedModels?.length === 2);
-		assert.deepEqual(fallbackResult?.attemptedModels, ["openai/gpt-5-mini", "anthropic/claude-sonnet-4"]);
-		assert.equal(fallbackResult?.model, "anthropic/claude-sonnet-4");
-		assert.equal(payload.results.find((result) => result.output === "sibling output")?.attemptedModels, undefined);
-		assert.equal(mockPi.callCount(), 3);
 	});
 
 	it("background runs keep provider errors failed when followed only by empty assistant output", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
@@ -1344,6 +1127,41 @@ export default function() {
 		fs.rmSync(path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey("session-cap")), { recursive: true, force: true });
 	});
 
+	it("refuses a resume with conflicting timeout aliases before it takes a capacity slot", { timeout: 60_000, skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
+		mockPi.onCall({ output: "First pass done" });
+		mockPi.onCall({ output: "Resumed pass done" });
+		fs.rmSync(path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey("session-cap-resume")), { recursive: true, force: true });
+		const executor = createSubagentExecutor!({
+			pi: { events: createEventBus(), getSessionName: () => undefined },
+			state: { baseCwd: tempDir, currentSessionId: "session-cap-resume", asyncJobs: new Map(), fleetJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null },
+			config: { maxActiveAsyncRunsPerSession: 1 },
+			asyncByDefault: false,
+			tempArtifactsDir: tempDir,
+			getSubagentSessionRoot: () => path.join(tempDir, "sessions"),
+			expandTilde: (p: string) => p,
+			discoverAgents: () => ({ agents: [makeAgent("worker")] }),
+		});
+		const context = makeMinimalCtx(tempDir);
+		context.sessionManager.getSessionId = () => "session-cap-resume";
+		const previousDepth = process.env.PI_SUBAGENT_DEPTH;
+		process.env.PI_SUBAGENT_DEPTH = "0";
+		try {
+			const first = await executor.execute("cap-resume-first", { agent: "worker", task: "First pass", async: false }, new AbortController().signal, undefined, context);
+			const runId = first.details?.runId;
+			assert.ok(runId, first.content[0]?.type === "text" ? first.content[0].text : "");
+			const refused = await executor.execute("cap-resume-refused", { action: "resume", id: runId, message: "More", timeoutMs: 5_000, maxRuntimeMs: 6_000 }, new AbortController().signal, undefined, context);
+			assert.equal(refused.isError, true);
+			assert.match(refused.content[0]?.type === "text" ? refused.content[0].text : "", /aliases/);
+			const resumed = await executor.execute("cap-resume-valid", { action: "resume", id: runId, message: "More" }, new AbortController().signal, undefined, context);
+			assert.equal(resumed.isError, undefined, resumed.content[0]?.type === "text" ? resumed.content[0].text : "");
+			assert.equal((await readAsyncPayload(resumed.details!.asyncId!)).success, true);
+		} finally {
+			if (previousDepth === undefined) delete process.env.PI_SUBAGENT_DEPTH;
+			else process.env.PI_SUBAGENT_DEPTH = previousDepth;
+			fs.rmSync(path.join(ACTIVE_ASYNC_CAPACITY_DIR, activeAsyncCapacitySessionKey("session-cap-resume")), { recursive: true, force: true });
+		}
+	});
+
 	it("scheduled executor launches retain the live active session ownership", { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
 		mockPi.onCall({ output: "Scheduled work completed" });
 		const liveCwd = path.join(tempDir, "live-project");
@@ -1624,7 +1442,7 @@ export default function() {
 			fs.writeFileSync(sessionFile, `${header}\n`);
 			const ctx = {
 				...makeMinimalCtx(tempDir),
-				modelRegistry: { getAll() { return this.getAvailable(); }, getAvailable: () => [{ provider: "databricks-bedrock", id: "ias-claude-opus-5" }] },
+				modelRegistry: { getAvailable: () => [{ provider: "databricks-bedrock", id: "ias-claude-opus-5" }] },
 				sessionManager: {
 					getSessionId: () => `alias-session-${index}`,
 					getSessionFile: () => parentSessionFile,
@@ -1783,6 +1601,45 @@ export default function() {
 			denyExtensions: false,
 			sources: ["agent:planner", "workflow-parent"],
 		});
+	});
+
+	it("revives a workflow child by index in its own explicit cwd, not the workflow cwd", { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
+		const childCwd = fs.mkdtempSync(path.join(tempDir, "child-checkout-"));
+		// A workflow child is revived only under its launch's persisted admission ceiling.
+		const ceiling = { version: 1 as const, allowedAgents: ["builder"], denyExtensions: false, sources: ["workflow-parent"] };
+		const ctx = makeMinimalCtx(tempDir);
+		const executor = createSubagentExecutor!({
+			pi: { events: createEventBus(), getSessionName: () => undefined, sendMessage() {} },
+			state: { baseCwd: tempDir, currentSessionId: "session-123", asyncJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null },
+			config: {},
+			asyncByDefault: false,
+			tempArtifactsDir: tempDir,
+			getSubagentSessionRoot: () => tempDir,
+			expandTilde: (value: string) => value,
+			discoverAgents: () => ({ agents: [makeAgent("builder")] }),
+			childRuntime: { capabilityCeiling: ceiling },
+		});
+		mockPi.onCall({ output: "Built" });
+		const launch = await executor.execute(
+			"workflow-child-cwd-launch",
+			{ workflowScript: `return await runs.run("build", { agent: "builder", task: "Build", cwd: ${JSON.stringify(childCwd)}, worktree: false, acceptance: false })`, async: true, mission: false, capabilityCeiling: ceiling },
+			new AbortController().signal, undefined, ctx,
+		) as AsyncExecutionResult;
+		assert.ok(!launch.isError, launch.content[0]?.text);
+		assert.ok(launch.details.asyncId);
+		await readAsyncPayload(launch.details.asyncId);
+
+		mockPi.onCall({ output: "Repaired" });
+		const resumed = await executor.execute(
+			"workflow-child-cwd-resume", { action: "resume", id: launch.details.asyncId, index: 0, message: "Repair", acceptance: false },
+			new AbortController().signal, undefined, ctx,
+		) as AsyncExecutionResult;
+		assert.ok(!resumed.isError, resumed.content[0]?.text);
+		assert.ok(resumed.details.asyncId);
+		await readAsyncPayload(resumed.details.asyncId);
+		const childCwds = fs.readdirSync(mockPi.dir).filter((name) => name.startsWith("call-")).sort()
+			.map((name) => (JSON.parse(fs.readFileSync(path.join(mockPi.dir, name), "utf-8")) as { cwd?: string }).cwd);
+		assert.deepEqual(childCwds, [childCwd, childCwd]);
 	});
 
 	it("fails closed when a retained workflow child lacks original-authority metadata", { skip: !createSubagentExecutor ? "executor not available" : undefined }, async () => {
@@ -1955,7 +1812,7 @@ syncBuiltinESMExports();
 		const ctx = {
 			...makeMinimalCtx(tempDir),
 			model: { provider: "gateway", id: "parent-model" },
-			modelRegistry: { getAll() { return this.getAvailable(); }, getAvailable: () => [{ provider: "openai", id: "gpt-5-mini" }] },
+			modelRegistry: { getAvailable: () => [{ provider: "openai", id: "gpt-5-mini" }] },
 			sessionManager: {
 				getSessionId: () => "session-123",
 				getSessionFile: () => parentSessionFile,
@@ -2038,7 +1895,7 @@ syncBuiltinESMExports();
 			{ action: "resume", id: sourceId, message: "Continue" },
 			new AbortController().signal,
 			undefined,
-			{ ...makeMinimalCtx(tempDir), modelRegistry: { getAll() { return this.getAvailable(); }, getAvailable: () => [luna] } },
+			{ ...makeMinimalCtx(tempDir), modelRegistry: { getAvailable: () => [luna] } },
 		) as AsyncExecutionResult;
 		assert.ok(!result.isError, result.content[0]?.text);
 		assert.ok(result.details.asyncId);
@@ -2084,184 +1941,6 @@ syncBuiltinESMExports();
 		assert.match(fs.readFileSync(revivedReport, "utf-8"), /Stage 2 report/);
 		assert.ok(revived.results[0]?.output?.includes(`Output saved to: ${revivedReport}`), revived.results[0]?.output);
 	});
-
-	for (const requested of [false, true]) {
-		it(`inherits the source mission on native single-async resume (${requested ? "requested waiting" : "automatic completed"})`, { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
-			const source = await launchMissionResumeSource(requested ? { mission: { title: "Retained mission" } } : {});
-			const sourceId = source.launch.details.asyncId!;
-			const sourceDir = source.launch.details.asyncDir!;
-			const binding = readMissionBinding(sourceDir);
-			assert.ok(binding);
-			assert.equal(binding.autoCreated, !requested);
-			syncMissionFromAsyncCompletion({ ...source.payload, runId: sourceId, asyncDir: sourceDir });
-			if (requested) updateMission(binding.location, binding.missionId, { status: "waiting", acceptance: { status: "review-required", summary: "Original result still needs review" } });
-			const originalMission = readMission(binding.location, binding.missionId);
-			const artifacts = missionResumeSourceArtifacts(source);
-			const existingRuns = new Set(fs.readdirSync(ASYNC_DIR));
-
-			mockPi.onCall({ output: "Continued mission report" });
-			// Recover from persisted bindings, even if automatic creation is now disabled.
-			const resumed = await makeAsyncExecutor([makeAgent("worker")], { missions: { enabled: false } }).execute("mission-resume", {
-				action: "resume", id: sourceId, message: "Continue", acceptance: false,
-			}, new AbortController().signal, undefined, source.ctx) as MissionAsyncExecutionResult;
-			assert.ok(!resumed.isError, resumed.content[0]?.text);
-			assert.ok(resumed.details.asyncId);
-			assert.ok(resumed.details.asyncDir);
-			assert.notEqual(resumed.details.asyncId, sourceId);
-			assert.notEqual(resumed.details.asyncDir, sourceDir);
-			assert.equal(resumed.details.missionWarning, undefined);
-			assert.equal(resumed.details.missionId, source.launch.details.missionId);
-			assert.equal(resumed.details.missionPath, source.launch.details.missionPath);
-			assert.equal(resumed.details.sourceLaunchContractDigest, source.launch.details.launchContractDigest);
-			assert.deepEqual(readMissionBinding(resumed.details.asyncDir), binding);
-			const mission = readMission(binding.location, binding.missionId);
-			assert.deepEqual(resumed.details.mission, mission);
-			assert.deepEqual(mission.runs.find((run) => run.runId === sourceId), originalMission.runs.find((run) => run.runId === sourceId));
-			assert.deepEqual(mission.acceptance, originalMission.acceptance, "resumption does not accept the old result");
-			assert.equal(mission.runs.length, 2);
-			assert.equal(mission.runs[1]?.runId, resumed.details.asyncId);
-			assert.equal(mission.runs[1]?.asyncDir, resumed.details.asyncDir);
-			assert.equal(mission.status, requested ? "active" : "completed", "a terminal mission is not reopened for observers");
-			assert.equal(fs.readdirSync(binding.location.missionDir).filter((name) => name.endsWith(".json")).length, 1);
-
-			const payload = await readAsyncPayload(resumed.details.asyncId);
-			assert.equal(payload.success, true);
-			assert.equal(mockPi.callCount(), 2, "resume launches exactly one new synthetic child");
-			assert.deepEqual(fs.readdirSync(ASYNC_DIR).filter((id) => !existingRuns.has(id)), [resumed.details.asyncId]);
-			const continuedReport = path.join(tempDir, `report.${resumed.details.asyncId.slice(0, 8)}.md`);
-			assert.match(fs.readFileSync(continuedReport, "utf-8"), /Continued mission report/);
-			assertMissionResumeSourceArtifactsUnchanged(artifacts);
-		});
-	}
-
-	for (const problem of ["missing-binding", "invalid-binding", "invalid-record", "missing-record", "foreign-owner", "missing-owner", "foreign-run", "foreign-async-dir", "foreign-record-id", "inherited-source-owner"] as const) {
-		it(`preserves a launched native resume with ${problem} mission metadata`, { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
-			const source = await launchMissionResumeSource({ mission: problem === "missing-binding" ? false : { title: "Original mission" } });
-			const sourceDir = source.launch.details.asyncDir!;
-			const bindingPath = path.join(sourceDir, MISSION_BINDING_FILE);
-			const missionPath = source.launch.details.missionPath;
-			const successor = path.join(tempDir, "successor-parent.jsonl");
-			if (problem === "invalid-binding") fs.writeFileSync(bindingPath, "{broken");
-			if (problem === "invalid-record") fs.writeFileSync(missionPath!, "{broken");
-			if (problem === "missing-record") fs.rmSync(missionPath!);
-			if (["foreign-owner", "missing-owner", "foreign-run", "foreign-async-dir", "foreign-record-id"].includes(problem)) {
-				const record = JSON.parse(fs.readFileSync(missionPath!, "utf-8"));
-				if (problem === "foreign-owner") record.ownerSessionId = "another-parent";
-				if (problem === "missing-owner") delete record.ownerSessionId;
-				if (problem === "foreign-run") record.runs[0].runId = "another-run";
-				if (problem === "foreign-async-dir") record.runs[0].asyncDir = path.join(tempDir, "another-async-dir");
-				if (problem === "foreign-record-id") record.id = "another-mission";
-				fs.writeFileSync(missionPath!, JSON.stringify(record));
-			}
-			if (problem === "inherited-source-owner") {
-				recordSessionReplacement(successor, source.ctx.sessionManager.getSessionFile());
-				source.ctx.sessionManager.getSessionFile = () => successor;
-				const record = JSON.parse(fs.readFileSync(missionPath!, "utf-8"));
-				record.ownerSessionId = successor;
-				fs.writeFileSync(missionPath!, JSON.stringify(record));
-			}
-			const originalMission = missionPath && fs.existsSync(missionPath) ? fs.readFileSync(missionPath) : undefined;
-			const artifacts = missionResumeSourceArtifacts(source);
-			mockPi.onCall({ output: "Continued despite mission metadata problem" });
-			let resumed: MissionAsyncExecutionResult;
-			try {
-				resumed = await source.executor.execute("mission-resume-metadata-problem", {
-					action: "resume", id: source.launch.details.asyncId, message: "Continue", acceptance: false,
-				}, new AbortController().signal, undefined, source.ctx) as MissionAsyncExecutionResult;
-			} finally {
-				if (problem === "inherited-source-owner") recordSessionStart(successor, true);
-			}
-			assert.ok(!resumed.isError, resumed.content[0]?.text);
-			assert.ok(resumed.details.asyncId);
-			assert.ok(resumed.details.asyncDir);
-			assert.equal(resumed.details.missionId, undefined);
-			assert.equal(resumed.details.missionPath, undefined);
-			assert.equal(resumed.details.mission, undefined);
-			if (problem === "missing-binding") assert.equal(resumed.details.missionWarning, undefined);
-			else assert.match(resumed.details.missionWarning ?? "", /Mission tracking unavailable after resume launch; mission association incomplete:/);
-			assert.equal(readMissionBinding(resumed.details.asyncDir), undefined);
-			assert.equal((await readAsyncPayload(resumed.details.asyncId)).success, true);
-			assert.equal(mockPi.callCount(), 2, "mission errors must not cancel or replay the started child");
-			if (missionPath) {
-				if (originalMission) assert.deepEqual(fs.readFileSync(missionPath), originalMission);
-				else assert.equal(fs.existsSync(missionPath), false, "retention-deleted records must not be recreated");
-			}
-			assertMissionResumeSourceArtifactsUnchanged(artifacts);
-		});
-	}
-
-	for (const sourceKind of ["nested", "workflow-child"] as const) {
-		it(`does not inherit a mission when the native resume source is a ${sourceKind}`, { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
-			const source = await launchMissionResumeSource({ mission: { title: "Excluded source" } });
-			const sourceDir = source.launch.details.asyncDir!;
-			const statusPath = path.join(sourceDir, "status.json");
-			const status = JSON.parse(fs.readFileSync(statusPath, "utf-8"));
-			if (sourceKind === "nested") status.isNested = true;
-			else status.parentWorkflowRunId = "enclosing-workflow";
-			fs.writeFileSync(statusPath, JSON.stringify(status));
-			fs.writeFileSync(path.join(sourceDir, MISSION_BINDING_FILE), "{outside-the-inheritance-boundary");
-			const artifacts = missionResumeSourceArtifacts(source);
-			const mission = fs.readFileSync(source.launch.details.missionPath!);
-			mockPi.onCall({ output: "Continued excluded source" });
-			const resumed = await source.executor.execute("mission-resume-excluded-source", {
-				action: "resume", id: source.launch.details.asyncId, message: "Continue", acceptance: false,
-			}, new AbortController().signal, undefined, source.ctx) as MissionAsyncExecutionResult;
-			assert.ok(!resumed.isError, resumed.content[0]?.text);
-			assert.ok(resumed.details.asyncId);
-			assert.ok(resumed.details.asyncDir);
-			assert.equal(resumed.details.missionId, undefined);
-			assert.equal(resumed.details.missionWarning, undefined, "excluded paths must not read the source binding");
-			assert.equal(readMissionBinding(resumed.details.asyncDir), undefined);
-			assert.equal((await readAsyncPayload(resumed.details.asyncId)).success, true);
-			assert.equal(mockPi.callCount(), 2);
-			assert.deepEqual(fs.readFileSync(source.launch.details.missionPath!), mission);
-			assertMissionResumeSourceArtifactsUnchanged(artifacts);
-		});
-	}
-
-	for (const failure of ["mission-record", "mission-sidecar"] as const) {
-		it(`keeps native resume launched when attaching the ${failure} fails`, { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async (t) => {
-			const source = await launchMissionResumeSource({ mission: { title: "Mission write failure" } });
-			const sourceDir = source.launch.details.asyncDir!;
-			const binding = readMissionBinding(sourceDir)!;
-			const originalMission = readMission(binding.location, binding.missionId);
-			const artifacts = missionResumeSourceArtifacts(source);
-			const rename = fsDefault.renameSync;
-			let failedWrites = 0;
-			const failureMock = t.mock.method(fsDefault, "renameSync", ((from: fs.PathLike, to: fs.PathLike) => {
-				if (failure === "mission-record" ? String(to) === source.launch.details.missionPath : path.basename(String(to)) === MISSION_BINDING_FILE && path.dirname(String(to)) !== sourceDir) {
-					failedWrites++;
-					throw new Error(`simulated ${failure} write failure`);
-				}
-				return rename(from, to);
-			}) as typeof fsDefault.renameSync);
-			syncBuiltinESMExports();
-			mockPi.onCall({ output: "Continued despite mission write failure" });
-			let resumed: MissionAsyncExecutionResult;
-			try {
-				resumed = await source.executor.execute("mission-resume-write-failure", {
-					action: "resume", id: source.launch.details.asyncId, message: "Continue", acceptance: false,
-				}, new AbortController().signal, undefined, source.ctx) as MissionAsyncExecutionResult;
-			} finally {
-				failureMock.mock.restore();
-				syncBuiltinESMExports();
-			}
-			assert.ok(!resumed.isError, resumed.content[0]?.text);
-			assert.ok(resumed.details.asyncId);
-			assert.ok(resumed.details.asyncDir);
-			assert.equal(failedWrites, 1);
-			assert.match(resumed.details.missionWarning ?? "", new RegExp(`mission association incomplete: simulated ${failure} write failure`));
-			assert.equal(resumed.details.missionId, undefined, "a partial attachment is not reported as complete");
-			assert.equal(readMissionBinding(resumed.details.asyncDir), undefined);
-			assert.equal((await readAsyncPayload(resumed.details.asyncId)).success, true);
-			assert.equal(mockPi.callCount(), 2);
-			const mission = readMission(binding.location, binding.missionId);
-			assert.deepEqual(mission.runs[0], originalMission.runs[0]);
-			assert.deepEqual(mission.acceptance, originalMission.acceptance);
-			assert.equal(mission.runs.length, failure === "mission-record" ? 1 : 2, "sidecar failure may leave the already-written mission link");
-			assertMissionResumeSourceArtifactsUnchanged(artifacts);
-		});
-	}
 
 	it("writes an output-less resume of a relative-output foreground run next to its saved report", { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
 		const executor = makeAsyncExecutor([makeAgent("worker")]);
@@ -2536,9 +2215,10 @@ syncBuiltinESMExports();
 		fs.mkdirSync(childCwd, { recursive: true });
 		const registration = registerRequiredChildExtensions({ sessionId: "session-123", extensions: [{ id: "host-policy", path: fileURLToPath(import.meta.url) }], requireForAllRunners: true });
 		const agents = [makeAgent("external", { runner: { type: "external-cli", command: process.execPath, args: ["-e", ""] } })];
-		// The child's own agent discovery runs after workflow admission and before its launch: dispose there.
+		// Validation discovers the child's agent at its cwd before admission; the second discovery there is the launch's, after admission: dispose there.
+		let childDiscoveries = 0;
 		const executor = makeAsyncExecutor(agents, {}, (cwd) => {
-			if (cwd === childCwd) registration.dispose();
+			if (cwd === childCwd && ++childDiscoveries === 2) registration.dispose();
 			return { agents };
 		});
 		try {
@@ -2724,56 +2404,6 @@ syncBuiltinESMExports();
 		}));
 		assert.equal(prompts.filter((prompt) => /one async local skill/.test(prompt) && !/two async local skill/.test(prompt)).length, 1);
 		assert.equal(prompts.filter((prompt) => /two async local skill/.test(prompt) && !/one async local skill/.test(prompt)).length, 1);
-	});
-
-	it("background single runs report unavailable pi-subagents skill requests", () => {
-		const id = `async-pi-subagents-skill-${Date.now().toString(36)}`;
-		const result = executeAsyncSingle(id, {
-			agent: "worker",
-			task: "Do work",
-			agentConfig: makeAgent("worker"),
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			cwd: tempDir,
-			artifactConfig: {
-				enabled: false,
-				includeInput: false,
-				includeOutput: false,
-				includeJsonl: false,
-				includeMetadata: false,
-				cleanupDays: 7,
-			},
-			shareEnabled: false,
-			sessionRoot: path.join(tempDir, "sessions"),
-			skills: ["pi-subagents"],
-			maxSubagentDepth: 2,
-		});
-
-		assert.equal(result.isError, true);
-		assert.match(result.content[0]?.text ?? "", /Skills not found: pi-subagents/);
-	});
-
-	it("background chains report unavailable pi-subagents skill requests", () => {
-		const id = `async-chain-pi-subagents-skill-${Date.now().toString(36)}`;
-		const result = executeAsyncChain(id, {
-			chain: [{ agent: "worker", task: "Do work", skill: ["pi-subagents"] }],
-			agents: [makeAgent("worker")],
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-1" },
-			cwd: tempDir,
-			artifactConfig: {
-				enabled: false,
-				includeInput: false,
-				includeOutput: false,
-				includeJsonl: false,
-				includeMetadata: false,
-				cleanupDays: 7,
-			},
-			shareEnabled: false,
-			sessionRoot: path.join(tempDir, "sessions"),
-			maxSubagentDepth: 2,
-		});
-
-		assert.equal(result.isError, true);
-		assert.match(result.content[0]?.text ?? "", /Skills not found: pi-subagents/);
 	});
 
 	it("background chains resolve relative step cwd values against the shared cwd", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {

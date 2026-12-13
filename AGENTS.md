@@ -6,6 +6,8 @@ This file intentionally does not duplicate user-global or tool-level instruction
 
 ## Documentation map
 
+- [0.91.0-fork.2 full community synchronization](docs/maintenance/2026-12-13-community-0.91.0-fork.2.md): exact community `main` integration (`5781b594`), nine typed tools adoption, retained fallback/idleTimeoutMs/UNKNOWN/MCP-readiness/fork-copy contracts, and validation boundaries.
+
 - [0.88.0-fork.1 published-tag synchronization](docs/maintenance/2026-11-11-community-0.88.0.md): exact stable scope, timeout/fallback and format preservation, deferred fork-copy deletion, external Undici security scope and source-only evidence.
 
 - [0.87.0-fork.1 community synchronization](docs/maintenance/2026-11-10-community-0.87.0.md): exact published community tag, deduplicated backports, retained fork safety/format contracts and source-only validation boundaries.
@@ -37,7 +39,7 @@ This file intentionally does not duplicate user-global or tool-level instruction
 - [0.76.1 maintained upgrade](docs/maintenance/2026-10-06-community-0.76.1.md): community merge, retained installed model-pool repair, validation and installation/restart boundaries.
 
 - [Standalone background execution](docs/standalone-background.md) documents npm runner peer aliasing, host resolution, and startup compatibility across package updates.
-- [Background wait timeout contract](docs/configuration.md#waittool) documents the 60-minute unconfigured window, blocking-only call-level `timeoutMs`, and rejection of short non-blocking subscription/polling misuse. Regression coverage is in `test/unit/bg-wait-timeout-contract.test.ts`.
+- [Background wait timeout contract](docs/configuration.md) documents the 60-minute unconfigured window, blocking-only call-level `timeoutMs`, and rejection of short non-blocking subscription/polling misuse. Regression coverage is in `test/unit/wait-timeout-contract.test.ts` and `test/unit/wait-subscription-format.test.ts`.
 
 ## Fork synchronization and releases
 

@@ -4,7 +4,7 @@ project: workspace
 status: active
 truth_mode: maintained
 created: 2026-10-06
-verified: 2026-11-11
+verified: 2026-12-13
 verified_by: manual
 verification_scope: Candidate identity and release contract; publication and active-session loading require separate acceptance
 ---
@@ -23,15 +23,15 @@ Applies only to chenhaoxiang/pi-subagents. The community project remains [nicoba
 
 ## Baseline for this release
 
-Candidate `0.91.0-fork.1` integrates selected community 0.91 changes while retaining the maintained fork's heterogeneous-model fallback, idle-timeout, runner/host compatibility, UNKNOWN reconciliation and fail-closed recovery behavior. It preserves the 0.89.0-fork.4 Herdr/native-placement ownership fixes and does not migrate live sessions, wait stores or missions during source synchronization.
+Candidate `0.91.0-fork.2` integrates community `main` through `5781b5946a1df709e6021ce71875a6b4091cebfe` (nine typed subagent tools, codemode support, remote Herdr Core placement, pane-placed resume, and workflow/resume fixes) while retaining the maintained fork's heterogeneous-model fallback, activity-based `idleTimeoutMs`, runner/host compatibility, UNKNOWN reconciliation, MCP readiness probe hardening, and fail-closed recovery behavior. It does not migrate live sessions, wait stores or missions during source synchronization.
 
-Previous release **0.89.0-fork.4** (`c703c928b8ac4d248d342ae201f1887a60dd7ccd`) is unchanged. Continue to enforce wait-record v2 and mission schema 2 coexistence boundaries. Do not delete retained fork copies or replay UNKNOWN work.
+Previous release **0.91.0-fork.1** (`f2e6bd3e22f3b71b0232392f77583ef112d57e55`) remains unchanged for rollback. Continue to enforce wait-record v2 and mission schema 2 coexistence boundaries. Do not delete retained fork copies or replay UNKNOWN work.
 
 ## Publish every version
 
 1. Fetch origin/main and create an isolated worktree from the latest remote integration branch. Keep all pre-existing dirty work untouched.
 2. Merge only reviewed community changes when needed; resolve conflicts without discarding fork fixes. Update package version, lockfile metadata (when present), and both README files.
-3. Run typecheck, `npm run build:pkg`, targeted fork/package/peer-loader/background-wait regressions and tool-activation smoke. Required GitHub CI must pass: Linux/Windows unit/integration shards, official standalone, Bun workflow, nested-wait, loader capability and clean installs. Distinguish those results from any unrun full local macOS suite; do not claim all local platform tests passed. Review the exact diff and required CI.
+3. Run lint, typecheck, `npm run build:pkg`, and targeted fork/package/peer-loader/background-wait regressions. Required GitHub CI must pass: Linux/Windows unit/integration shards, official standalone, Bun workflow, nested-wait, loader capability and clean installs. Distinguish those results from any unrun full local macOS suite; do not claim all local platform tests passed. Review the exact diff and required CI.
 4. Merge the PR normally, then verify the remote main contains the validated head.
 5. At that exact main commit, run `npm run build:pkg` then `npm pack ./dist-pkg --ignore-scripts --pack-destination tmp/release`. Package only compiled dist-pkg; the source manifest remains private. Inspect/extract the tarball and smoke-load it in an isolated Pi agent directory without model requests.
 6. Write `release-manifest.json` using `schemaVersion: 1`, the actual package GitHub `repository`, exact package `version`, `tag: "v<version>"`, the exact 40/64-hex `sourceCommit`, and top-level 64-hex `packageSha256` for the tarball bytes. A top-level `packageFilename` may name the asset. Keep community base and mirror tip. An existing nested `package` object may remain, but `package.sha256` must equal `packageSha256` and its filename/size must describe those same bytes; never substitute the manifest hash or a source archive hash. This keeps new assets directly consumable by existing release-provenance readers. Generate `SHA256SUMS` for both the tarball and manifest. Never rewrite older immutable manifests/assets to retrofit this contract.
@@ -40,7 +40,7 @@ Previous release **0.89.0-fork.4** (`c703c928b8ac4d248d342ae201f1887a60dd7ccd`) 
 
 ## Installation
 
-See [the 0.91.0 maintenance record](maintenance/2026-11-23-community-0.90.0.md) for this candidate's exact source, validation and release/install boundaries.
+See [the 0.91.0-fork.2 maintenance record](maintenance/2026-12-13-community-0.91.0-fork.2.md) for this candidate's exact source, validation and release/install boundaries.
 
 Prefer the pinned git command in README. For offline/artifact installs, download the three release assets into a temporary directory, verify the checksums, then extract the package into a permanent user-owned package directory and run `pi install /absolute/path/to/package`. Do not leave an active install under a temporary release directory. Restart Pi after this upgrade; disk updates do not replace code already loaded by an active session. Let active work finish before restarting.
 

@@ -352,7 +352,6 @@ export interface ControlConfig {
 	failedToolAttemptsBeforeAttention?: number;
 	notifyOn?: ControlEventType[];
 	notifyChannels?: ControlNotificationChannel[];
-	checkInAfterMs?: number;
 }
 
 export interface ResolvedControlConfig {
@@ -387,16 +386,6 @@ export interface CompletionBatchConfig {
 	stragglerWindowMs?: number;
 }
 
-export interface WaitToolConfigObject {
-	enabled?: boolean;
-	/** Default blocking window and non-blocking subscription lifetime for bg_wait; unconfigured fallback is 60 minutes. */
-	defaultTimeoutMs?: number;
-	/** Registers the wait tool under this name instead of bg_wait, e.g. when another extension uses bg_wait. */
-	name?: string;
-}
-
-export type WaitToolConfig = boolean | WaitToolConfigObject;
-
 export interface ControlEvent {
 	type: ControlEventType;
 	from?: ActivityState;
@@ -418,6 +407,8 @@ export interface ControlEvent {
 	hasCommandController?: boolean;
 	currentToolDurationMs?: number;
 	currentPath?: string;
+	/** Bounded, display-safe preview of the open tool call's arguments; the bash open-tool notice shows it as the running command. */
+	currentToolArgs?: string;
 	elapsedMs?: number;
 	recentFailureSummary?: string;
 	workflowKey?: string;
@@ -924,6 +915,8 @@ export interface SteeringRecoveryDescriptor {
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	launchResolvedExtensions?: LaunchResolvedChildExtensions;
 	share: boolean;
+	/** Where this run's own children are recorded: its launch's first, then those of the runs it continues. */
+	nestedChildScopes?: NestedChildScope[];
 	sessionDir?: string;
 	artifactsDir?: string;
 	artifactConfig?: ArtifactConfig;
@@ -1453,10 +1446,6 @@ export interface WaitCompletionChild {
 	timeoutRecovery?: TimeoutRecoveryProjection;
 }
 
-/**
- * Terminal completion observed for a run a bg_wait call covered. Carries run
- * identity and the artifact trail; output text stays in the tool result content.
- */
 export interface WaitCompletion {
 	runId: string;
 	workflowReceiptPath?: string;
@@ -1486,7 +1475,7 @@ export interface AgentCapabilityRow {
 	runner: { type: "pi" } | { type: "external-cli"; adapter?: string; command: string; machine?: string; available: boolean; unavailableReason?: string; capabilities: ExternalCliCapabilities } | { type: "external-job"; provider: string; available?: boolean; capabilities: ExternalJobRunnerStatus["capabilities"] };
 	tools: { ambient: boolean; names: string[]; excludeTools?: string[]; mcpDirectTools: string[]; mutationTools?: string[] };
 	model?: { value?: string; fallbackModels?: string[]; thinking?: string | false; unavailable?: true };
-	execution?: { defaultAsync?: boolean; timeoutMs?: number };
+	execution?: { defaultAsync?: boolean; timeoutMs?: number; idleTimeoutMs?: number };
 	acceptance?: { policy?: AcceptanceInput; role?: AcceptanceRole };
 	output?: { path?: string; mode?: OutputMode };
 	extensions?: { names?: string[]; subagentOnly?: string[]; skills?: string[] };
@@ -1501,15 +1490,13 @@ export interface Details {
 	toolCallId?: string;
 	/** Run-level context summary. "mixed" when children resolved to different modes. */
 	context?: "fresh" | "fork" | "mixed";
+	/** Folder holding this launch's fork copies when a configured session directory placed them; unset when they sit next to the parent session. */
+	forkSessionsDir?: string;
 	results: SingleResult[];
+	/** A background launch passed its checks but its run could not be created or its runner could not start, so nothing ran; not set when the call's input was refused. */
+	startFailed?: boolean;
 	workflowChildren?: WorkflowChildSummary;
 	workflowTerminalProof?: WorkflowTerminalProof;
-	/**
-	 * Terminal completion payloads for runs this bg_wait call observed
-	 * finishing. Async completions travel as result files that are consumed and
-	 * deleted after text delivery, so without this field their run and artifact
-	 * identity never reaches tool_result details.
-	 */
 	completions?: WaitCompletion[];
 	wait?: {
 		reason: "window_elapsed";
@@ -1778,6 +1765,12 @@ export interface NestedRouteInfo {
 	capabilityToken: string;
 }
 
+/** A nested route and the parent run id that one run's children carry on it. */
+export interface NestedChildScope {
+	route: NestedRouteInfo;
+	parentRunId: string;
+}
+
 export interface AsyncStartedEvent {
 	lifecycleArtifactVersion?: SubagentLifecycleArtifactVersion;
 	id?: string;
@@ -1886,8 +1879,21 @@ export interface HerdrCoreLocalMachineReference {
 	cwd: string;
 }
 
+/** A remote Herdr Core machine (`hc machine ls`), reached through this Pi's own core with `terminal.run { on }`. `id` is the hc machine id and `on` its name, which prefixes every terminal address there (`<on>/tN`). `target` is the machine's ssh target, used for the bridge runtime directory and socket forward. `socket` and `parentTerminal` are this Pi's own core socket and terminal. `cwd` is the directory on that machine. */
+export interface HerdrCoreRemoteMachineReference {
+	provider: "herdr-core";
+	id: string;
+	on: string;
+	target: string;
+	socket: string;
+	parentTerminal: string;
+	cwd: string;
+}
+
+export type HerdrCoreMachineReference = HerdrCoreLocalMachineReference | HerdrCoreRemoteMachineReference;
+
 /** Where a placed native Pi child runs. A reference without `target` is on this machine. */
-export type PlacementMachineReference = HerdrMachineReference | HerdrLocalMachineReference | HerdrCoreLocalMachineReference | RexMachineReference;
+export type PlacementMachineReference = HerdrMachineReference | HerdrLocalMachineReference | HerdrCoreMachineReference | RexMachineReference;
 
 export interface ExternalCliMachineStatus extends HerdrMachineReference {
 	remoteGit?: HerdrRemoteGitStatus;
@@ -2092,6 +2098,8 @@ export interface AsyncStatus {
 		label?: string;
 		workflowKey?: string;
 		lane?: WorkflowLaneMetadata;
+		/** A workflow child's explicit cwd, recorded at launch so an indexed revive starts there instead of the workflow cwd. */
+		cwd?: string;
 		/** Worktree path copied at setup; the handoff stays authoritative for the cwd. */
 		worktreePath?: string;
 		/** Display-only branch copied at launch; handoff remains authoritative. */
@@ -2696,10 +2704,6 @@ export interface RunSyncOptions {
 	outputClaimPath?: string;
 	outputMode?: OutputMode;
 	maxSubagentDepth?: number;
-	/** Effective parent wait-tool setting propagated to the child runtime. */
-	waitToolEnabled?: boolean;
-	/** Effective parent default wait window propagated to the child runtime. */
-	waitToolDefaultTimeoutMs?: number;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	runFanoutBudget?: RunFanoutBudgetDescriptor;
 	nestedRoute?: NestedRouteInfo;
@@ -2778,9 +2782,6 @@ export interface ProactiveSkillSubagentsConfig {
 	preferredAgent?: string;
 }
 
-export type ToolDescriptionMode = "full" | "compact" | "custom";
-export type ToolActivationMode = "auto" | "dynamic" | "eager";
-export type SubagentToolExposure = "direct" | "deferred";
 export type InlineToolDisplay = "rich" | "summary";
 
 export interface ScheduledRunsConfig {
@@ -2793,6 +2794,7 @@ export interface ScheduledRunsConfig {
 export type FleetViewPlacement = "aboveEditor" | "belowEditor";
 export type AsyncWidgetLayout = "adaptive" | "rows";
 export type FastServiceTier = "priority" | "ultrafast";
+export type SessionSwitchAnswer = "take" | "leave" | "stay";
 
 export const FLEET_KEYBINDING_ACTIONS = [
 	"close",
@@ -2833,6 +2835,13 @@ export interface ForkContextConfig {
 	model?: string;
 }
 
+export interface SessionSwitchConfig {
+	/** Bound the switch prompt in milliseconds. Unset or 0 waits for an answer in a TUI. */
+	promptTimeoutMs?: number;
+	/** What a `promptTimeoutMs` expiry answers instead of waiting. Defaults to "take". */
+	timeoutAnswer?: SessionSwitchAnswer;
+}
+
 export interface ActiveAsyncCapacityConfig {
 	/** Reclaim failed runner slots after this age when process proof is unknown; false keeps strict retention. */
 	abandonedSlotReleaseAfterMs?: number | false;
@@ -2870,12 +2879,6 @@ export interface ExtensionConfig {
 	modelResponseAliases?: Record<string, string[]>;
 	/** Named argv prefixes for background runners; agents select one with `launcher: <name>`. User config only. */
 	runnerLaunchers?: Record<string, string[]>;
-	/** Tool description variant registered for the parent-facing subagent tool. Defaults to split metadata. */
-	toolDescriptionMode?: ToolDescriptionMode;
-	/** How a new parent session offers the subagent tool. Defaults to auto. */
-	toolActivation?: ToolActivationMode;
-	/** "deferred" keeps `subagent` out of the model's tool list; codemode scripts launch async runs with tools.subagent(...). Defaults to "direct". */
-	toolExposure?: SubagentToolExposure;
 	/** Keep a resumed session on the pi-subagents tool definitions and prompt text it already declared. Defaults to true. */
 	pinToolDeclarations?: boolean;
 	/** Register the pi-subagents slash commands and the foreground-detach shortcut. Defaults to true. */
@@ -2889,7 +2892,6 @@ export interface ExtensionConfig {
 	/** Experimental observer: mirror each native subagent's progress into a new Orca tab. */
 	orcaProgressTabs?: OrcaProgressTabsConfig;
 	forceTopLevelAsync?: boolean;
-	waitTool?: WaitToolConfig;
 	defaultSessionDir?: string;
 	singleRunOutputBaseDir?: string;
 	maxSubagentDepth?: number;
@@ -2901,9 +2903,17 @@ export interface ExtensionConfig {
 	maxActiveAsyncRunsPerSession?: number;
 	/** Active-capacity cleanup policy. */
 	capacity?: ActiveAsyncCapacityConfig;
+	/** How `/new`, `/resume`, `/fork` and `/clone` answer the switch prompt while this session has background work. */
+	sessionSwitch?: SessionSwitchConfig;
 	/** Global cap on simultaneously-running subagent tasks within a single run. Defaults to 20. */
 	globalConcurrencyLimit?: number;
-	/** Global default runtime deadline in milliseconds. Explicit call values and agent defaults win. */
+	/**
+	 * Global default runtime deadline in milliseconds, used when neither the call
+	 * (`timeoutMs`/`maxRuntimeMs`) nor the selected agent provides a timeout. It applies
+	 * to foreground launches, background single-agent runs and resumes, and each child of
+	 * an async composite; the composite itself stays unbounded at the top level.
+	 * Must be a positive integer; invalid values are ignored.
+	 */
 	timeoutMs?: number;
 	/** Global default inactivity window in milliseconds. Child stream/tool activity resets it; no wall-clock cap is imposed. */
 	idleTimeoutMs?: number;
@@ -3060,7 +3070,7 @@ export const POLL_INTERVAL_MS = 250;
 export const WIDGET_ANIMATION_INTERVAL_MS = 1000;
 export const MAX_WIDGET_JOBS = 4;
 export const DEFAULT_SUBAGENT_MAX_DEPTH = 2;
-export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "status", "reconcile", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "command.status", "command.yield", "command.cancel", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model", "schedule.create", "schedule.list", "schedule.show", "schedule.history", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"] as const;
+export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "status", "reconcile", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "wait", "reply", "command.status", "command.yield", "command.cancel", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model", "schedule.create", "schedule.list", "schedule.show", "schedule.history", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"] as const;
 
 export const DEFAULT_FORK_PREAMBLE =
 	"You are a delegated subagent running from a fork of the parent session. " +

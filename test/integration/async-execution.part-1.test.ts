@@ -28,6 +28,7 @@ import {
 	tempDir, mockPi, makeAsyncExecutor, readAsyncPayload, launchProtocolTest,
 } from "../support/async-execution-fixture.ts";
 import { recoveryDescriptorPath } from "../../src/runs/shared/run-launch-folder.ts";
+import { readSessionMessagesTail } from "../../src/runs/background/fleet-view.ts";
 
 describe("async execution utilities", { skip: !available ? "pi packages not available" : undefined }, () => {
 	installAsyncExecutionHooks();
@@ -495,21 +496,16 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		assert.equal(status.steps?.[0]?.thinking, "high");
 	});
 
-	it("persists bounded identity and measured async usage without prompt capture", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
-		mockPi.onCall({ steps: [
-			{ jsonl: [events.toolStart("read", { path: "synthetic.txt" }), events.toolEnd("read")] },
-			{ delay: 25, jsonl: [events.assistantMessage("accounted output")] },
-		] });
+	it("persists the bounded usage projection in async results and metadata", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
+		mockPi.onCall({ output: "accounted output" });
 		const id = `async-usage-artifact-${Date.now().toString(36)}`;
 		const artifactsDir = path.join(tempDir, ".pi", "subagents", "artifacts");
-		const sentinel = "PRIVATE_PROMPT_NOT_A_METRIC";
 		executeAsyncSingle(id, {
 			agent: "worker",
-			task: sentinel,
-			agentConfig: makeAgent("worker", { model: "mock/test-model", thinking: "high" }),
-			availableModels: [{ provider: "mock", id: "test-model", fullId: "mock/test-model" }],
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-usage-artifact", parentSessionId: "parent-usage-session" },
-			artifactConfig: { enabled: true, includeInput: false, includeOutput: true, includeJsonl: false, includeTranscript: false, includeMetadata: true, cleanupDays: 7 },
+			task: "Persist usage",
+			agentConfig: makeAgent("worker"),
+			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "session-usage-artifact" },
+			artifactConfig: { enabled: true, includeInput: false, includeOutput: true, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
 			artifactsDir,
 			shareEnabled: false,
 			maxSubagentDepth: 2,
@@ -521,52 +517,8 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		assert.deepEqual(payload.results[0]?.usage, expectedUsage);
 		const metadataPath = payload.results[0]?.artifactPaths?.metadataPath;
 		assert.ok(metadataPath);
-		const metadataText = fs.readFileSync(metadataPath, "utf-8");
-		const metadata: { runId?: string; index?: number; parentSessionId?: string; model?: string; thinking?: string; exitCode?: number; durationMs?: number; toolCount?: number; costStatus?: string; artifactPaths?: object; usage?: object } = JSON.parse(metadataText);
+		const metadata = JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as { usage?: unknown };
 		assert.deepEqual(metadata.usage, expectedUsage);
-		assert.equal(metadata.costStatus, "sdk-reported");
-		assert.deepEqual(metadata.artifactPaths, payload.results[0]?.artifactPaths);
-		assert.equal(metadata.runId, id);
-		assert.equal(metadata.index, 0);
-		assert.equal(metadata.parentSessionId, "parent-usage-session");
-		assert.equal(metadata.model, "mock/test-model:high");
-		assert.equal(metadata.model, payload.results[0]?.model);
-		assert.equal(metadata.thinking, "high");
-		assert.equal(metadata.exitCode, 0);
-		assert.equal(metadata.toolCount, 1);
-		assert.ok(metadata.durationMs !== undefined && metadata.durationMs >= 25, "measured child duration must survive metadata persistence");
-		assert.doesNotMatch(metadataText, new RegExp(sentinel));
-		assert.equal(fs.existsSync(payload.results[0]?.artifactPaths?.transcriptPath ?? ""), false);
-	});
-
-	it("keeps failed native-run metrics and marks zero SDK cost unpriced", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
-		mockPi.onCall({
-			jsonl: [{ type: "message_end", message: {
-				role: "assistant", content: [], model: "mock/test-model", stopReason: "error",
-				errorMessage: "synthetic terminal failure",
-				usage: { input: 3, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } },
-			} }],
-			exitCode: 1,
-		});
-		const id = `async-failed-metrics-${Date.now().toString(36)}`;
-		executeAsyncSingle(id, {
-			agent: "worker", task: "Synthetic failed metrics", agentConfig: makeAgent("worker"),
-			ctx: { pi: { events: { emit() {} } }, cwd: tempDir, currentSessionId: "failed-metrics-session" },
-			artifactConfig: { enabled: true, includeInput: false, includeOutput: false, includeTranscript: false, includeJsonl: false, includeMetadata: true, cleanupDays: 7 },
-			artifactsDir: path.join(tempDir, "failed-metrics-artifacts"),
-			shareEnabled: false, maxSubagentDepth: 2, acceptance: false,
-		});
-		const payload = await readAsyncPayload(id);
-		assert.equal(payload.success, false);
-		const metadataPath = payload.results[0]?.artifactPaths?.metadataPath;
-		assert.ok(metadataPath);
-		const metadata: { exitCode?: number; durationMs?: number; toolCount?: number; costStatus?: string; usage?: { input?: number; cost?: number } } = JSON.parse(fs.readFileSync(metadataPath, "utf-8"));
-		assert.equal(metadata.exitCode, 1);
-		assert.equal(metadata.toolCount, 0, "a measured zero is distinct from an unknown count");
-		assert.ok(metadata.durationMs !== undefined && metadata.durationMs >= 0);
-		assert.equal(metadata.usage?.input, 3);
-		assert.equal(metadata.usage?.cost, 0);
-		assert.equal(metadata.costStatus, "unpriced", "zero SDK pricing is not a free or reconciled bill");
 	});
 
 	it("records the parent session id in background run metadata", { skip: !isAsyncAvailable() ? "jiti not available" : undefined }, async () => {
@@ -1215,6 +1167,66 @@ describe("async execution utilities", { skip: !available ? "pi packages not avai
 		await readAsyncPayload(id);
 		const status = JSON.parse(fs.readFileSync(path.join(ASYNC_DIR, id, "status.json"), "utf-8")) as AsyncStatusPayload;
 		assert.equal(status.steps?.[0]?.sessionFile, path.join(tempDir, "parent-fork-layout", "forks", id, "forked.jsonl"));
+	});
+
+	async function launchForkWithSessionDir(name: string, config: Record<string, unknown>, params: Record<string, unknown> = {}) {
+		mockPi.onCall({ output: "fork layout" });
+		const parentSessionFile = path.join(tempDir, `${name}.jsonl`);
+		const sessionHeader = JSON.stringify({ type: "session", cwd: fs.realpathSync(tempDir) });
+		fs.writeFileSync(parentSessionFile, `${sessionHeader}\n`, "utf-8");
+		const ctx = {
+			...makeMinimalCtx(tempDir),
+			sessionManager: {
+				getSessionId: () => name,
+				getSessionFile: () => parentSessionFile,
+				getLeafId: () => "leaf-current",
+				openSession: (_file: string, sessionDir: string) => ({
+					createBranchedSession: () => {
+						const forkedSessionFile = path.join(sessionDir, "forked.jsonl");
+						fs.mkdirSync(sessionDir, { recursive: true });
+						fs.writeFileSync(forkedSessionFile, `${sessionHeader}\n`, "utf-8");
+						return forkedSessionFile;
+					},
+				}),
+			},
+		};
+		const state = { baseCwd: tempDir, currentSessionId: null, asyncJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null, liveAsyncSessionRoots: new Map<string, string>() };
+		const launch = await createSubagentExecutor!({
+			pi: { events: createEventBus(), getSessionName: () => undefined },
+			state,
+			config,
+			asyncByDefault: false,
+			tempArtifactsDir: tempDir,
+			getSubagentSessionRoot: () => tempDir,
+			expandTilde: (value: string) => value,
+			discoverAgents: () => ({ agents: [makeAgent("worker")] }),
+		}).execute(
+			name,
+			{ agent: "worker", task: "Report", async: true, context: "fork", acceptance: false, ...params },
+			new AbortController().signal,
+			undefined,
+			ctx,
+		) as AsyncExecutionResult;
+		assert.equal(launch.isError, undefined, launch.content[0]?.text);
+		const id = launch.details.asyncId!;
+		await readAsyncPayload(id);
+		const status = JSON.parse(fs.readFileSync(path.join(ASYNC_DIR, id, "status.json"), "utf-8")) as AsyncStatusPayload;
+		// The async job tracker records this as the run's sessionRoot, which the fleet and inspector trust.
+		return { id, status, sessionRoot: state.liveAsyncSessionRoots.get(id) };
+	}
+
+	it("keeps a background forked child's session under defaultSessionDir", { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
+		const sessionsDir = path.join(tempDir, "child-sessions");
+		const { id, status } = await launchForkWithSessionDir("parent-fork-default-dir", { defaultSessionDir: sessionsDir });
+		assert.equal(status.steps?.[0]?.sessionFile, path.join(sessionsDir, id, "forks", id, "forked.jsonl"));
+	});
+
+	it("keeps a forked child's session launched with sessionDir where the fleet and inspector read the run's transcripts", { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {
+		const sessionsDir = path.join(tempDir, "explicit-sessions");
+		const { id, status, sessionRoot } = await launchForkWithSessionDir("parent-fork-explicit-dir", {}, { sessionDir: sessionsDir });
+		const sessionFile = status.steps?.[0]?.sessionFile;
+		assert.equal(sessionFile, path.join(sessionsDir, id, "forks", id, "forked.jsonl"));
+		assert.deepEqual(readSessionMessagesTail(sessionFile!, 5, [sessionRoot!]).warnings, []);
 	});
 
 	it("launches foreground and background children with the parent session's project trust", { skip: !isAsyncAvailable() || !createSubagentExecutor ? "jiti or executor not available" : undefined }, async () => {

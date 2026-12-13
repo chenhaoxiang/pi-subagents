@@ -119,9 +119,9 @@ function isRegisteredProvider(provider: string, availableModels: AvailableModelI
 }
 
 /** {@link KnownProviders} for one launch; the full catalog is copied at most once. */
-export function knownModelProviders(registry: { getAll(): ReadonlyArray<{ provider: string }> }): KnownProviders {
+export function knownModelProviders(registry: { getAll?: () => ReadonlyArray<{ provider: string }> } | undefined): KnownProviders {
 	let providers: string[] | undefined;
-	return () => providers ??= [...new Set(registry.getAll().map((model) => model.provider))];
+	return () => providers ??= typeof registry?.getAll === "function" ? [...new Set(registry.getAll().map((model) => model.provider))] : [];
 }
 
 /**

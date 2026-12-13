@@ -167,15 +167,15 @@ describe("async runner execution", () => {
 	it("formats interactive yield and headless auto-drain guidance separately", () => {
 		const interactive = formatAsyncStartedMessage("Async: worker [interactive]", true);
 		assert.match(interactive, /^Async: worker \[interactive\]\n/);
-		assert.match(interactive, /Return control now: native completion wakes you, so do not sleep, poll, or call bg_wait for it\./);
-		assert.match(interactive, /subagent\(\{ action: "status", id: "\.\.\." \}\)/);
+		assert.match(interactive, /Completion wakes you; keep working or end your turn\. Do not sleep or poll for it\./);
+		assert.match(interactive, /subagent_status\(\{id:"\.\.\."\}\)/);
 		assert.ok(interactive.length <= 400, `interactive receipt is ${interactive.length} chars`);
-		assert.doesNotMatch(interactive, /bg_wait\(\{ id:/i);
+		assert.doesNotMatch(interactive, /subagent_wait/);
 		assert.doesNotMatch(interactive, /auto-drains current-session background work/i);
 
 		const headless = formatAsyncStartedMessage("Async: worker [headless]", false);
 		assert.match(headless, /non-interactive run.*auto-drains current-session subagent work at agent_end/i);
-		assert.match(headless, /use bg_wait only for results this turn needs from work without native notification/i);
+		assert.match(headless, /use subagent_wait\(\{\}\) only when this turn needs the result/i);
 		assert.equal(headless.split("\n").length, 3);
 		assert.doesNotMatch(headless, /nonBlocking: true/);
 		assert.doesNotMatch(headless, /By default, return control to the user/i);
@@ -203,14 +203,12 @@ describe("async runner execution", () => {
 			ctx,
 			asyncDir: path.join(process.cwd(), ".tmp-async-test"),
 			maxSubagentDepth: 2,
-			waitToolEnabled: false,
 			toolBudget: { hard: 3, block: ["find"] },
 			configToolBudget: { hard: 5, block: ["ls"] },
 		});
 
 		assert.ok("steps" in result, "expected successful step build");
 		assert.deepEqual(result.steps[0]?.toolBudget, { hard: 3, block: ["find"] });
-		assert.equal(result.steps[0]?.waitToolEnabled, false);
 		assert.deepEqual(result.steps[1]?.toolBudget, { hard: 2, block: ["grep"] });
 	});
 	it("carries the resolved model context window into async runner steps", () => {
@@ -263,39 +261,35 @@ describe("async runner execution", () => {
 		assert.deepEqual(parallel.parallel.map((step) => step.timeoutMs), [DEFAULT_ASYNC_TIMEOUT_MS, 7_000]);
 	});
 
-	it("uses the global idle default for composite children without overriding agent hard deadlines", () => {
-		const idleTimeoutMs = 86_400_000;
-		const result = buildAsyncRunnerSteps("idle-default-run", {
-			chain: [
-				{ agent: "default-worker", task: "default idle" },
-				{
-					parallel: [
-						{ agent: "default-worker", task: "parallel idle" },
-						{ agent: "hard-worker", task: "hard deadline" },
-						{ agent: "idle-worker", task: "agent idle" },
-					],
-				},
-			],
-			agents: [
-				agent("default-worker"),
-				{ ...agent("hard-worker"), defaultTimeoutMs: 7_000 },
-				{ ...agent("idle-worker"), defaultIdleTimeoutMs: 9_000 },
-			],
-			ctx,
-			asyncDir: path.join(process.cwd(), ".tmp-async-idle-default-test"),
+	it("gives async children no default deadline in an interactive session, keeping agent-level deadlines", () => {
+		const result = buildAsyncRunnerSteps("interactive-timeout-run", {
+			chain: [{ parallel: [{ agent: "default-worker", task: "default" }, { agent: "custom-worker", task: "custom" }] }],
+			agents: [agent("default-worker"), { ...agent("custom-worker"), defaultTimeoutMs: 7_000 }],
+			ctx: { ...ctx, interactive: true },
+			asyncDir: path.join(process.cwd(), ".tmp-async-timeout-test"),
 			maxSubagentDepth: 2,
-			defaultIdleTimeoutMs: idleTimeoutMs,
 		});
-
 		assert.ok("steps" in result, "expected successful step build");
-		assert.equal(result.steps[0]?.idleTimeoutMs, idleTimeoutMs);
-		const parallel = result.steps[1];
+		const parallel = result.steps[0];
 		assert.ok(parallel && "parallel" in parallel && Array.isArray(parallel.parallel));
-		assert.deepEqual(parallel.parallel.map((step) => ({ timeoutMs: step.timeoutMs, idleTimeoutMs: step.idleTimeoutMs })), [
-			{ timeoutMs: undefined, idleTimeoutMs },
-			{ timeoutMs: 7_000, idleTimeoutMs: undefined },
-			{ timeoutMs: undefined, idleTimeoutMs: 9_000 },
-		]);
+		assert.deepEqual(parallel.parallel.map((step) => step.timeoutMs), [undefined, 7_000]);
+	});
+
+	it("bounds async children with config timeoutMs when their agent sets none, in any session", () => {
+		for (const interactive of [true, false]) {
+			const result = buildAsyncRunnerSteps("config-timeout-run", {
+				chain: [{ parallel: [{ agent: "default-worker", task: "default" }, { agent: "custom-worker", task: "custom" }] }],
+				agents: [agent("default-worker"), { ...agent("custom-worker"), defaultTimeoutMs: 7_000 }],
+				ctx: { ...ctx, interactive },
+				asyncDir: path.join(process.cwd(), ".tmp-async-timeout-test"),
+				maxSubagentDepth: 2,
+				configTimeoutMs: 5_400_000,
+			});
+			assert.ok("steps" in result, "expected successful step build");
+			const parallel = result.steps[0];
+			assert.ok(parallel && "parallel" in parallel && Array.isArray(parallel.parallel));
+			assert.deepEqual(parallel.parallel.map((step) => step.timeoutMs), [5_400_000, 7_000]);
+		}
 	});
 
 	it("uses agent tool budget before config default when no run override exists", () => {

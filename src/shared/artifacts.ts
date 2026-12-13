@@ -264,7 +264,8 @@ function removeOldEntry(entryPath: string, cutoff: number): void {
 	}
 }
 
-export function cleanupAllArtifactDirs(maxAgeDays: number): void {
+/** `defaultSessionDir` is the configured, resolved one: launches under it keep fork copies in `<dir>/<run id>/forks/<run id>/`. */
+export function cleanupAllArtifactDirs(maxAgeDays: number, _defaultSessionDir?: string): void {
 	cleanupOldArtifacts(TEMP_ARTIFACTS_DIR, maxAgeDays);
 
 	const sessionsBase = path.join(getAgentDir(), "sessions");

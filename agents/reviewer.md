@@ -4,7 +4,6 @@ description: Versatile review specialist for code diffs, plans, proposed solutio
 tools: read, grep, find, ls, watchdog_diff, contact_supervisor
 acceptanceRole: read-only
 thinking: high
-idleTimeoutMs: 1800000
 systemPromptMode: replace
 inheritProjectContext: true
 inheritSkills: false
