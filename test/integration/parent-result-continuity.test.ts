@@ -117,12 +117,9 @@ for (const { outcome, exitOwner } of [
 	{ outcome: "failed", exitOwner: true },
 	{ outcome: "complete", exitOwner: false },
 ] as const) {
-	// Windows intentionally uses the native hidden, non-detached runner policy (#1711).
-	const attachedRunnerLoss = process.platform === "win32" && exitOwner;
-	const expectedState = attachedRunnerLoss ? "failed" : outcome;
-	const title = attachedRunnerLoss
-		? `reports Windows attached runner loss before scripted ${outcome} after parent process exit without takeover or relaunch`
-		: `reads the original ${outcome} single-async result after parent ${exitOwner ? "process exit" : "session shutdown"} without takeover or relaunch`;
+	// Upstream #3565 keeps Windows background runners alive after parent exit too,
+	// matching POSIX survival and continuity semantics on every platform.
+	const title = `reads the original ${outcome} single-async result after parent ${exitOwner ? "process exit" : "session shutdown"} without takeover or relaunch`;
 	it(title, { timeout: 120_000 }, async (t) => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuity-"));
 		const cwd = path.join(root, "project");
@@ -188,32 +185,29 @@ for (const { outcome, exitOwner } of [
 			const observer = save("fresh", await fresh.request<HostIdentity>("start"));
 			assert.notEqual(observer.pid, identity.pid);
 			assert.notEqual(observer.header.id, identity.header.id, "fresh manager must have a genuinely new header");
-			if (attachedRunnerLoss) await until("the native attached runner to exit with its Windows parent", () => checkRecordedPidLiveness(runnerProcess), (state) => state === "dead");
 			const activeRead = save("fresh-after-shutdown-status", await fresh.call({ id: runId }, "subagent_status"));
 			assert.notEqual(activeRead.isError, true, text(activeRead));
-			assert.match(text(activeRead), attachedRunnerLoss ? /State: failed/ : /State: running/);
+			assert.match(text(activeRead), /State: running/);
 			assert.equal(activeRead.details.recovery?.reason, "foreign_session");
 			const waiting = save("fresh-bg-wait", await fresh.call({ id: runId, timeoutMs: 1 }, "subagent_wait"));
 			assert.match(text(waiting), /No active run matched/);
 
-			if (!attachedRunnerLoss) {
-				// Exercise the existing liveness-probe seam only while the original runner lives.
-				const unknown = save("unknown-reconcile", inspectSubagentStatus({ action: "reconcile", id: runId }, {
-					kill: () => { throw Object.assign(new Error("test-only inaccessible PID boundary"), { code: "EPERM" }); },
-				}));
-				assert.equal(unknown.details.recovery?.state, "unknown");
-				assert.equal(unknown.details.recovery?.action, "reconcile");
-				assert.equal(read<AsyncStatus>(statusPath).state, "running");
-			}
+			// Exercise the existing liveness-probe seam only while the original runner lives.
+			const unknown = save("unknown-reconcile", inspectSubagentStatus({ action: "reconcile", id: runId }, {
+				kill: () => { throw Object.assign(new Error("test-only inaccessible PID boundary"), { code: "EPERM" }); },
+			}));
+			assert.equal(unknown.details.recovery?.state, "unknown");
+			assert.equal(unknown.details.recovery?.action, "reconcile");
+			assert.equal(read<AsyncStatus>(statusPath).state, "running");
 			assert.equal(mock.callCount(), 1);
 			await refused("fresh-resume-refused", fresh.call({ id: runId, message: "Must not take over the old child" }, "subagent_resume"), /not found in the active session/);
 
-			if (!attachedRunnerLoss) fs.writeFileSync(release, "finish the original child");
+			fs.writeFileSync(release, "finish the original child");
 			await until("the original result", () => fs.existsSync(resultPath), Boolean);
 			const preservedResult = path.join(root, "original-result.json");
 			fs.copyFileSync(resultPath, preservedResult);
 			const payload = read<PublishedResult>(preservedResult);
-			assert.equal(payload.success, expectedState === "complete");
+			assert.equal(payload.success, outcome === "complete");
 			assert.equal(payload.sessionId, identity.sessionFile);
 			assert.equal(payload.completionOwnerId, active.completionOwnerId);
 			assert.equal(payload.completionOwnerProcess?.pid, identity.pid);
@@ -221,63 +215,33 @@ for (const { outcome, exitOwner } of [
 			const child = payload.results[0];
 			assert.ok(child);
 			const report = child.artifactPaths?.outputPath;
-			if (attachedRunnerLoss) {
-				const repairMessage = `Async runner process ${active.pid} exited or disappeared before writing a result. Marked run failed by stale-run reconciliation.`;
-				assert.equal(fs.existsSync(release), false, "Windows loss must precede the scripted completion, not replace its outcome");
-				assert.equal(payload.id, runId);
-				assert.equal(payload.state, "failed");
-				assert.ok(payload.summary?.startsWith(repairMessage), payload.summary);
-				assert.equal(child.success, false);
-				assert.equal(child.error, payload.summary);
-				assert.equal(child.output, payload.summary);
-				assert.notEqual(child.output, output);
-				assert.equal(child.acceptance, undefined, "reconciliation must not manufacture child acceptance");
-				assert.equal(report, undefined, "the unreleased child did not produce a final report");
-				const events = fs.readFileSync(path.join(asyncDir, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { type: string; runId?: string; pid?: number; message?: string });
-				const repairs = events.filter((event) => event.type === "subagent.run.repaired_stale");
-				assert.equal(repairs.length, 1);
-				assert.equal(repairs[0]?.runId, runId);
-				assert.equal(repairs[0]?.pid, active.pid);
-				assert.equal(repairs[0]?.message, payload.summary);
-				assert.equal(events.some((event) => event.type === "subagent.run.completed"), false);
-			} else {
-				assert.equal(child.output, output);
-				assert.equal(child.acceptance?.status, "review-required");
-				assert.ok(report);
-				assert.equal(fs.readFileSync(report, "utf8").trim(), output);
-			}
-			const originalHash = report ? hash(report) : undefined;
+			assert.equal(child.output, output);
+			assert.equal(child.acceptance?.status, "review-required");
+			assert.ok(report);
+			assert.equal(fs.readFileSync(report, "utf8").trim(), output);
+			const originalHash = hash(report);
 			const resultHash = hash(resultPath);
 			assert.equal(hash(preservedResult), resultHash, "preserve the exact delivery envelope before the owner can retire it");
 			const settled = save("settled-status", await until("the original terminal status", () => read<AsyncStatus>(statusPath),
-				(status) => status.state === expectedState && typeof status.endedAt === "number"));
-			assert.equal(settled.state, expectedState);
+				(status) => status.state === outcome && typeof status.endedAt === "number"));
+			assert.equal(settled.state, outcome);
 			assert.ok(settled.endedAt! >= shutdown.shutdownAt!, "the child must finish after parent shutdown");
 			if (!exitOwner) await until("the still-live host's runner close observer", () => read<ProcessTerminal>(path.join(asyncDir, "process-terminal.json")), (proof) => proof.state === "observed");
 			const descriptorPath = recoveryDescriptorPath(DIRS.async, runId);
 			const descriptorHash = hash(descriptorPath);
 			const bindingHash = hash(path.join(asyncDir, "mission.json"));
 			const terminalRead = save("fresh-terminal-status", await fresh.call({ id: runId }, "subagent_status"));
-			assert.match(text(terminalRead), new RegExp(`State: ${expectedState}`));
+			assert.match(text(terminalRead), new RegExp(`State: ${outcome}`));
 			assert.ok(text(terminalRead).includes(`Result: ${resultPath}`));
 			const reconciled = save("fresh-terminal-reconcile", await fresh.call({ id: runId, view: "reconcile" }, "subagent_status"));
 			assert.notEqual(reconciled.isError, true, text(reconciled));
-			assert.match(text(reconciled), new RegExp(`State: ${expectedState}`));
+			assert.match(text(reconciled), new RegExp(`State: ${outcome}`));
 			assert.ok(text(reconciled).includes(`Result: ${resultPath}`));
 			assert.equal(reconciled.details.recovery?.reason, "foreign_session");
-			if (attachedRunnerLoss) {
-				assert.equal(settled.processTerminal?.state, "unknown");
-				assert.equal(settled.processTerminal?.reason, "stale-repair");
-				assert.equal(reconciled.details.lifecycleStatus?.processTerminal?.state, "unknown");
-				assert.equal(reconciled.details.lifecycleStatus?.processTerminal?.reason, "proof-write-failed");
-				assert.notEqual(read<ProcessTerminal>(path.join(asyncDir, "process-terminal.json")).state, "observed", "stale repair must not certify the lost close observer");
-				assert.deepEqual(settled.steps?.[0]?.acceptance, active.steps?.[0]?.acceptance);
-			} else {
-				assert.equal(reconciled.details.lifecycleStatus?.processTerminal?.state, exitOwner ? "unknown" : "observed", "session shutdown keeps the host close observer; process exit leaves unobserved runner closure unknown");
-			}
+			assert.equal(reconciled.details.lifecycleStatus?.processTerminal?.state, exitOwner ? "unknown" : "observed", "session shutdown keeps the host close observer; process exit leaves unobserved runner closure unknown");
 			const mission = save("fresh-mission-show", await fresh.call({ op: "show", missionId: launch.details.missionId }, "subagent_mission"));
 			assert.equal(mission.details.mission?.ownerSessionId, identity.sessionFile);
-			assert.equal(mission.details.mission?.status, expectedState === "complete" ? "waiting" : "failed");
+			assert.equal(mission.details.mission?.status, outcome === "complete" ? "waiting" : "failed");
 			assert.deepEqual(mission.details.mission?.runs.map((run) => run.runId), [runId]);
 			await refused("fresh-transcript-refused", fresh.call({ id: runId, view: "transcript" }, "subagent_status"), /only available.*owned by the current session/);
 			await refused("fresh-terminal-resume-refused", fresh.call({ id: runId, message: "Do not revive this foreign terminal run" }, "subagent_resume"), /not found in the active session/);
@@ -300,22 +264,15 @@ for (const { outcome, exitOwner } of [
 			const delivered = await until("the reopened owner's notification", () => reopened!.request("snapshot"), (value) => notices(value).length === 1);
 			save("reopened-notification", delivered);
 			assert.equal(notices(delivered)[0]?.message.details?.runs?.[0]?.runId, runId);
-			assert.equal(notices(delivered)[0]?.message.details?.runs?.[0]?.status, expectedState === "complete" ? "completed" : "failed");
+			assert.equal(notices(delivered)[0]?.message.details?.runs?.[0]?.status, outcome === "complete" ? "completed" : "failed");
 			await reopened.request("reload");
 			assert.equal(notices(await reopened.request("snapshot")).length, 1, "reload cannot deliver a duplicate notice");
 			const afterOwner = save("fresh-after-owner-return", await fresh.call({ id: runId }, "subagent_status"));
-			assert.match(text(afterOwner), new RegExp(`State: ${expectedState}`));
+			assert.match(text(afterOwner), new RegExp(`State: ${outcome}`));
 			const outputLog = text(afterOwner).split("\n").find((line) => line.startsWith("Output: "))?.slice("Output: ".length);
 			assert.ok(outputLog);
-			if (attachedRunnerLoss) {
-				assert.equal(fs.existsSync(release), false);
-				assert.equal(fs.readFileSync(outputLog, "utf8").includes(output), false, "retained log must not pretend the scripted result was produced");
-				assert.equal(hash(preservedResult), resultHash);
-			} else {
-				assert.ok(fs.readFileSync(outputLog, "utf8").includes(output));
-				assert.ok(report);
-				assert.equal(hash(report), originalHash);
-			}
+			assert.ok(fs.readFileSync(outputLog, "utf8").includes(output));
+			assert.equal(hash(report), originalHash);
 			assert.equal(read<AsyncStatus>(statusPath).sessionId, identity.sessionFile);
 			assert.equal(read<AsyncStatus>(statusPath).completionOwnerId, active.completionOwnerId);
 			assert.deepEqual(read<AsyncStatus>(statusPath).steps?.[0]?.acceptance, settled.steps?.[0]?.acceptance);
@@ -334,7 +291,7 @@ for (const { outcome, exitOwner } of [
 				}
 			});
 			assert.deepEqual(scenarioRuns, [runId], "no replacement run may be allocated under either session owner");
-			save("summary", { runId, missionId: launch.details.missionId, report, outputSha256: originalHash, resultSha256: resultHash, childLaunches: mock.callCount(), processTerminal: reconciled.details.lifecycleStatus?.processTerminal, outcome: expectedState, scriptedOutcome: outcome, resultOrigin: attachedRunnerLoss ? "stale-run-reconciliation" : "child", platform: process.platform, exitOwner });
+			save("summary", { runId, missionId: launch.details.missionId, report, outputSha256: originalHash, resultSha256: resultHash, childLaunches: mock.callCount(), processTerminal: reconciled.details.lifecycleStatus?.processTerminal, outcome, scriptedOutcome: outcome, resultOrigin: "child", platform: process.platform, exitOwner });
 			t.diagnostic(`Continuity artifacts: ${root}`);
 		} catch (error) {
 			scenarioFailed = true;

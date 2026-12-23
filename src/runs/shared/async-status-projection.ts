@@ -72,6 +72,8 @@ export interface AsyncStatusSnapshotNode {
 	agent?: string;
 	model?: string;
 	thinking?: ThinkingLevel;
+	/** Step nodes that stand for a workflow child with its own async run: that run's id, as `runs[].id` showed it. */
+	runId?: string;
 	hostStep?: AsyncStatusSnapshotHostStep;
 	children?: AsyncStatusSnapshotNode[];
 	recovery?: AsyncRecoveryProjection;
@@ -429,7 +431,7 @@ function projectMaterializedStep(step: AsyncJobStep, index: number, child: Async
 	const laneActivity = activityFor(step, ctx);
 	const selfActivity = selfStep ? activityFor(selfStep, ctx) : undefined;
 	const activity = laneActivity || selfActivity || live.activity ? { ...laneActivity, ...selfActivity, ...live.activity } : undefined;
-	const node: AsyncStatusSnapshotNode = { ...live, id, kind: "step", label };
+	const node: AsyncStatusSnapshotNode = { ...live, id, kind: "step", label, runId: live.id };
 	const progressText = publicOptionalText(selfStep?.progressText ?? step.progressText, ctx.caps.maxStringLength);
 	const progressUpdatedAt = publicTime(selfStep?.progressUpdatedAt ?? step.progressUpdatedAt);
 	if (progressText) node.progressText = progressText;
@@ -624,9 +626,17 @@ export function workflowChildOwners(jobs: Iterable<AsyncJobState>): Map<string, 
 	return owners;
 }
 
-/** The workflow run a delegated run belongs to: the run that lists it, else the id it was launched under. */
-export function workflowOwnerRunId(runId: string, parentWorkflowRunId: string | undefined, owners: ReadonlyMap<string, string>): string | undefined {
-	return owners.get(runId) ?? parentWorkflowRunId;
+/** Each workflow run's delegated runs; a run belongs to the run that lists it (`owners`), else the id it was launched under. */
+export function workflowChildrenByOwner(jobs: Iterable<AsyncJobState>, owners: ReadonlyMap<string, string>): Map<string, AsyncJobState[]> {
+	const childrenByOwner = new Map<string, AsyncJobState[]>();
+	for (const job of jobs) {
+		const owner = owners.get(job.asyncId) ?? job.parentWorkflowRunId;
+		if (!owner) continue;
+		const children = childrenByOwner.get(owner) ?? [];
+		children.push(job);
+		childrenByOwner.set(owner, children);
+	}
+	return childrenByOwner;
 }
 
 /** Project authoritative workflow facts into compact rows, annotated by preflight hints. */

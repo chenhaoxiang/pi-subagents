@@ -10,18 +10,18 @@ English | [中文](README.zh-CN.md)
 
 This repository is the maintained fork at <https://github.com/chenhaoxiang/pi-subagents> of [nicobailon/pi-subagents](https://github.com/nicobailon/pi-subagents).
 
-Release candidate `0.91.0-fork.2` integrates community `main` through `5781b594` (the 0.91 nine typed tools, codemode support, remote Herdr Core placement, pane-placed resume, and workflow/resume fixes) while retaining the maintained fork's heterogeneous-model fallback, activity-based `idleTimeoutMs`, runner/Pi 1.x compatibility, UNKNOWN reconciliation, MCP readiness probe hardening, and deferred fork-copy deletion.
+Release candidate `0.91.0-fork.3` integrates community `main` through `5d9cde8a` (official `v0.91.0` plus post-release Windows background survival and reliability fixes, Pi 1.10 MCP server namespace readiness, settings-based `worktreeSetupHook`, file-lease/capacity/claim race hardening, delivery durability, and explicit `subagent_resume` option validation) while retaining the maintained fork's heterogeneous-model fallback, activity-based `idleTimeoutMs`, runner/Pi 1.x compatibility, UNKNOWN reconciliation, MCP readiness probe hardening, and deferred fork-copy deletion.
 
 ## Releases and branch policy
 
 - `main`: our maintained integration and release branch, including fork fixes.
 - `upstream-main`: an exact mirror of the community's `main`, with no fork commits. Never install from this branch.
-- Changes enter `main` through reviewed pull requests; existing branches and history are retained. Previous published **0.91.0-fork.1** remains available for rollback.
+- Changes enter `main` through reviewed pull requests; existing branches and history are retained. Previous published **0.91.0-fork.2** remains available for rollback.
 
 Install the reproducible fork release:
 
 ```bash
-pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.2
+pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.3
 ```
 
 [GitHub Releases](https://github.com/chenhaoxiang/pi-subagents/releases) include the compiled installable tarball, a provenance manifest, and `SHA256SUMS`. These GitHub releases are not npm publications under the upstream author's namespace. See [release maintenance](docs/releasing.md) for asset installation and future releases.
@@ -30,11 +30,11 @@ pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.2
 
 https://github.com/user-attachments/assets/74410ddc-5e59-4dcd-94c8-c4d50519c2f3
 
-Your agent gets nine small tools in place of 0.90's one large tool and its skill. `subagent` starts children, and `subagent_agents`, `subagent_status`, `subagent_steer`, `subagent_resume`, `subagent_stop`, `subagent_wait`, `subagent_reply` and `subagent_workflow` manage them. Every field is declared, so the tools work the same on every model. Schedules, missions, agent files and the other rarely used features are tools that Pi's tool search loads only when your agent needs them. Once your agent delegates, it uses less than a third of the context 0.90 did (about 2,300 tokens for the nine tools and `contact_supervisor`), with every feature kept. In an interactive session, background runs without a `timeoutMs` no longer stop at 30 minutes; your agent gets a check-in instead. If your AGENTS.md, prompts or permission rules name the `subagent` tool or load the `pi-subagents` skill, see the [changelog](CHANGELOG.md) for what to change, and for everything else.
+Your agent gets nine small tools in place of 0.90's one large tool and its skill ([how they work](#how-it-works)). Every field is declared, so the tools work the same on every model. Once your agent delegates, it uses less than a third of the context 0.90 did, with every feature kept. In an interactive session, background runs without a `timeoutMs` no longer stop at 30 minutes; your agent gets a check-in instead. If your AGENTS.md, prompts or permission rules name the `subagent` tool or load the `pi-subagents` skill, see the [changelog](CHANGELOG.md) for what to change, and for everything else.
 
 ## Install
 
-Prefer the pinned fork release above (`pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.2`) or verified tarball assets from [GitHub Releases](https://github.com/chenhaoxiang/pi-subagents/releases). Do not install `npm:pi-subagents` when you rely on maintained fork features.
+Prefer the pinned fork release above (`pi install git:github.com/chenhaoxiang/pi-subagents@v0.91.0-fork.3`) or verified tarball assets from [GitHub Releases](https://github.com/chenhaoxiang/pi-subagents/releases). Do not install `npm:pi-subagents` when you rely on maintained fork features.
 
 That is the only required step. pi-subagents needs Pi 1.2.0 or newer. Background children use the host's SDK: npm Pi keeps its detached Node runner; the official Pi 1.2.0 Linux x64 standalone release loads the same runner through Pi's embedded SDK, without a separate SDK install. See [Standalone background execution](docs/standalone-background.md) for the supported boundary and validation gate.
 
@@ -84,7 +84,7 @@ Together they take about 2,300 tokens per request (measured on Claude). In a tes
 
 With Pi's codemode on at a session's first request, the session declares only `subagent` and `subagent_wait`, about 1,050 tokens per request, and your agent calls the other seven from codemode scripts; see [Configuration](docs/configuration.md#the-subagent-tools).
 
-Schedules, missions, worktree cleanup, agent files and the other rarely used features are tools of their own that are not declared up front. Your agent finds them with Pi's tool search, by what it wants to do, such as "schedule". pi-subagents adds Pi's tool search to the session for this, which adds about 267 tokens per request, and a search loads up to eight of these tools at once: about 2,800 tokens once per session on Claude, read from the prompt cache afterwards. Pi includes tool search unless it is started with `--no-extensions` or its settings remove it; then these tools are declared from the start and take about 4,100 tokens per request; see [Configuration](docs/configuration.md#the-subagent-tools).
+Schedules, missions, worktree cleanup, agent files and the other rarely used features are tools of their own that Pi's tool search loads when your agent needs them; see [Rarely used tools](docs/tool-reference.md#rarely-used-tools).
 
 Installing the extension does not start an automatic reviewer in the background. If you want every implementation reviewed, say so in your prompt or project instructions:
 

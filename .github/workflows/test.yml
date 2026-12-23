@@ -111,9 +111,16 @@ jobs:
         run: node --experimental-strip-types --import ./test/support/isolated-temp-root.mjs --test test/unit/schedule-claim-preservation.test.ts
 
   native-nested-wait:
+    name: native-nested-wait (${{ matrix.label }})
     strategy:
       matrix:
-        os: [macos-latest, windows-latest]
+        include:
+          # Keep macOS coverage on the standard Intel pool while arm64 capacity is constrained,
+          # preserving the required status check context name.
+          - label: macos-latest
+            os: macos-26-intel
+          - label: windows-latest
+            os: windows-latest
       fail-fast: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
