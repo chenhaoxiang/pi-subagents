@@ -1934,16 +1934,18 @@ export function resolveResumeTimeout(
 ): { timeoutMs?: number; idleTimeoutMs?: number; error?: string } {
 	if (input.absoluteDeadlineAt !== undefined) return {};
 	const allowIdleTimeout = options?.allowIdleTimeout !== false;
-	const hasExplicit = params.timeoutMs !== undefined || params.maxRuntimeMs !== undefined || (allowIdleTimeout && params.idleTimeoutMs !== undefined);
+	const { idleTimeoutMs: _ignoredIdleTimeoutMs, ...paramsWithoutIdle } = params;
+	const baseParams: SubagentParamsLike = allowIdleTimeout ? params : paramsWithoutIdle;
+	const hasExplicit = baseParams.timeoutMs !== undefined || baseParams.maxRuntimeMs !== undefined || (allowIdleTimeout && baseParams.idleTimeoutMs !== undefined);
 	const requested = hasExplicit
-		? params
+		? baseParams
 		: allowIdleTimeout && options?.recoveryIdleTimeoutMs !== undefined
-			? { ...params, idleTimeoutMs: options.recoveryIdleTimeoutMs }
+			? { ...baseParams, idleTimeoutMs: options.recoveryIdleTimeoutMs }
 			: allowIdleTimeout && options?.agentDefaultIdleTimeoutMs !== undefined
-				? { ...params, idleTimeoutMs: options.agentDefaultIdleTimeoutMs }
+				? { ...baseParams, idleTimeoutMs: options.agentDefaultIdleTimeoutMs }
 				: agentDefaultTimeoutMs !== undefined
-					? { ...params, timeoutMs: agentDefaultTimeoutMs }
-					: params;
+					? { ...baseParams, timeoutMs: agentDefaultTimeoutMs }
+					: baseParams;
 	return resolveSingleAgentLaunchTimeout(
 		requested,
 		true,

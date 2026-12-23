@@ -196,6 +196,10 @@ describe("resolveResumeTimeout", () => {
 		assert.deepEqual(resolveResumeTimeout({ timeoutMs: 90_000 }, undefined, withConfigTimeout, { allowIdleTimeout: false }), {
 			timeoutMs: 90_000,
 		});
+
+		assert.deepEqual(resolveResumeTimeout({ idleTimeoutMs: 120_000 }, 1_800_000, withConfigTimeout, { allowIdleTimeout: false }), {
+			timeoutMs: 1_800_000,
+		});
 	});
 
 	it("applies idleTimeoutMs precedence on Pi revivals and exposes idleTimeoutMs in RESUME_OPTION_KEYS", () => {
