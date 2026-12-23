@@ -6,6 +6,8 @@ This file intentionally does not duplicate user-global or tool-level instruction
 
 ## Documentation map
 
+- [0.91.0-fork.3 full community synchronization](docs/maintenance/2026-12-23-community-0.91.0-fork.3.md): exact community `main` integration (`5d9cde8a`, official `v0.91.0` + 2 post-release fixes), retained fallback/idleTimeoutMs/UNKNOWN/MCP-readiness/fork-copy contracts, and validation boundaries.
+
 - [0.91.0-fork.2 full community synchronization](docs/maintenance/2026-12-13-community-0.91.0-fork.2.md): exact community `main` integration (`5781b594`), nine typed tools adoption, retained fallback/idleTimeoutMs/UNKNOWN/MCP-readiness/fork-copy contracts, and validation boundaries.
 
 - [0.88.0-fork.1 published-tag synchronization](docs/maintenance/2026-11-11-community-0.88.0.md): exact stable scope, timeout/fallback and format preservation, deferred fork-copy deletion, external Undici security scope and source-only evidence.

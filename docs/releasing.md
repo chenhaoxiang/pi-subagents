@@ -4,7 +4,7 @@ project: workspace
 status: active
 truth_mode: maintained
 created: 2026-10-06
-verified: 2026-12-13
+verified: 2026-12-23
 verified_by: manual
 verification_scope: Candidate identity and release contract; publication and active-session loading require separate acceptance
 ---
@@ -23,9 +23,9 @@ Applies only to chenhaoxiang/pi-subagents. The community project remains [nicoba
 
 ## Baseline for this release
 
-Candidate `0.91.0-fork.2` integrates community `main` through `5781b5946a1df709e6021ce71875a6b4091cebfe` (nine typed subagent tools, codemode support, remote Herdr Core placement, pane-placed resume, and workflow/resume fixes) while retaining the maintained fork's heterogeneous-model fallback, activity-based `idleTimeoutMs`, runner/host compatibility, UNKNOWN reconciliation, MCP readiness probe hardening, and fail-closed recovery behavior. It does not migrate live sessions, wait stores or missions during source synchronization.
+Candidate `0.91.0-fork.3` integrates community `main` through `5d9cde8a` (official `v0.91.0` `ada4dc14` plus 2 post-tag fixes: Windows background process survival, Pi 1.10 MCP server namespace readiness, settings-based `worktreeSetupHook`, file-lease/capacity/claim race hardening, delivery durability, explicit `subagent_resume` option validation, and `pi-rust` binary host recognition) while retaining the maintained fork's heterogeneous-model fallback, activity-based `idleTimeoutMs`, runner/host compatibility, UNKNOWN reconciliation, MCP readiness probe hardening, and fail-closed recovery behavior. It does not migrate live sessions, wait stores or missions during source synchronization.
 
-Previous release **0.91.0-fork.1** (`f2e6bd3e22f3b71b0232392f77583ef112d57e55`) remains unchanged for rollback. Continue to enforce wait-record v2 and mission schema 2 coexistence boundaries. Do not delete retained fork copies or replay UNKNOWN work.
+Previous release **0.91.0-fork.2** (`c0e6288c47c30cef8c7ac63d512c62a038b3bcd7`) remains unchanged for rollback. Continue to enforce wait-record v2 and mission schema 2 coexistence boundaries. Do not delete retained fork copies or replay UNKNOWN work.
 
 ## Publish every version
 
@@ -40,7 +40,7 @@ Previous release **0.91.0-fork.1** (`f2e6bd3e22f3b71b0232392f77583ef112d57e55`) 
 
 ## Installation
 
-See [the 0.91.0-fork.2 maintenance record](maintenance/2026-12-13-community-0.91.0-fork.2.md) for this candidate's exact source, validation and release/install boundaries.
+See [the 0.91.0-fork.3 maintenance record](maintenance/2026-12-23-community-0.91.0-fork.3.md) for this candidate's exact source, validation and release/install boundaries.
 
 Prefer the pinned git command in README. For offline/artifact installs, download the three release assets into a temporary directory, verify the checksums, then extract the package into a permanent user-owned package directory and run `pi install /absolute/path/to/package`. Do not leave an active install under a temporary release directory. Restart Pi after this upgrade; disk updates do not replace code already loaded by an active session. Let active work finish before restarting.
 

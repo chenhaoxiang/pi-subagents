@@ -15,7 +15,7 @@ import type { ResolvedToolBudget, SubagentState } from "../../shared/types.ts";
 import { INTERCOM_SESSION_IDENTITY_EVENT } from "../../shared/types.ts";
 import { resolveCurrentSessionId } from "../../shared/session-identity.ts";
 import { getAgentDir } from "../../shared/utils.ts";
-import { isSubagentToolName } from "../../shared/subagent-tool-names.ts";
+import { isSubagentToolName } from "../../shared/tool-call.ts";
 import { registerChildWatchdog } from "../../watchdog/register-child.ts";
 import type { ChildWatchdogConfig } from "../../watchdog/child-status.ts";
 import { requestWatchdogPermission, type WatchdogPermissionRequest, type WatchdogPermissionResult } from "../../watchdog/permission-arbiter.ts";
@@ -25,7 +25,7 @@ import { inheritedNestedRouteOf } from "./nested-events.ts";
 import { createWaitExecute } from "../background/wait-tool.ts";
 import { drainOutstandingWork } from "../background/auto-drain.ts";
 import { MODEL_ONLY_TOOL } from "../../shared/extension-context.ts";
-import { SCRIPT_ONLY_HINT_END, scriptOnlyTools, waitFront } from "../../extension/core-tools.ts";
+import { SCRIPT_ONLY_HINT_END, scriptOnlyTools, WAIT_FRONT } from "../../extension/core-tools.ts";
 import { registerFronts } from "../../extension/typed-tools.ts";
 import type { SubagentParamsLike } from "../foreground/subagent-executor.ts";
 import {
@@ -278,17 +278,34 @@ function registerDeclaredToolCheck(pi: ExtensionAPI, config: ChildRuntimeConfig,
 	});
 }
 
-/** Installed after every other extension: a returned prompt freezes out sections added after it. */
+/** Installed last so the child boundary follows other extensions' instructions. */
 export function registerSubagentPromptBoundary(pi: ExtensionAPI, config: ChildRuntimeConfig): void {
 	if (config.requiredTools) registerDeclaredToolCheck(pi, config, config.requiredTools);
 	if (!rewritesChildPrompt(config)) return;
-	// A returned prompt replaces the whole system prompt of every request. A fork must send its
-	// parent's prompt unchanged to reuse its prompt cache, so its boundary goes in its task
-	// message instead (see projectForkRequest).
+	// A fork puts its boundary in the task message instead (see projectForkRequest).
 	if (config.forkCacheKey) return;
-	pi.on("before_agent_start", (event) => {
-		const finalized = appendChildBoundary(event.systemPrompt, { fanoutChild: config.fanoutChild, structuredOutput: Boolean(config.structuredOutput) });
-		return finalized === event.systemPrompt ? undefined : { systemPrompt: finalized };
+	const options = { fanoutChild: config.fanoutChild, structuredOutput: Boolean(config.structuredOutput) };
+	pi.on("before_agent_start", ({ systemPromptOptions }) => {
+		// Pi applies another extension's forced prompt after context_with_system.
+		const forced = systemPromptOptions.forceSystemPrompt;
+		if (forced === undefined) return;
+		const finalized = appendChildBoundary(forced, options);
+		return finalized === forced ? undefined : { systemPrompt: finalized };
+	});
+	// Forcing a prompt folds later tool declarations into the head. Append a request-only
+	// section instead: same bytes, no new entry for a nested fork to inherit.
+	pi.on("context_with_system", ({ messages }) => {
+		// A session_start notice can precede Pi's initial system message. Move only that
+		// message, never the later tool deltas, ahead of the notice.
+		const first = messages.findIndex((message) => message.role === "system");
+		if (first > 0) messages.unshift(...messages.splice(first, 1));
+		const head = messages[0];
+		const boundary = childBoundary(options);
+		if (head?.role === "system") {
+			messages[0] = { ...head, sections: { ...head.sections, subagent_boundary: boundary } };
+		} else {
+			messages.unshift({ role: "system", content: boundary, timestamp: 0 });
+		}
 	});
 }
 
@@ -344,7 +361,7 @@ export function systemMessagesBefore<T extends { role: string }>(messages: reado
 }
 
 /** The model that wrote a fork's inherited history. A `model_change` entry names no API. */
-export type InheritedModel = { provider: string; api?: string; model: string };
+type InheritedModel = { provider: string; api?: string; model: string };
 
 /**
  * The model of the last assistant message or `model_change` entry older than `forkedAt`. A fork
@@ -739,9 +756,9 @@ export default function registerSubagentPromptRuntime(pi: ExtensionAPI, config?:
 	const nestedRootRunId = inheritedNestedRouteOf(config)?.rootRunId;
 	if (!config.fanoutChild && typeof pi.registerTool === "function") {
 		const wait = createWaitExecute(pi, waitState, undefined, { nestedRootRunId });
-		registerFronts(pi, [waitFront()], {
+		registerFronts(pi, [WAIT_FRONT], {
 			flatten: (params) => params as SubagentParamsLike,
-			run: (id, request, _nested, signal, onUpdate, ctx) => wait(id, { id: request.id, all: request.all, nonBlocking: request.nonBlocking, timeoutMs: request.timeoutMs, stopOnAttention: request.stopOnAttention }, signal, onUpdate, ctx),
+			run: (_id, request, _nested, signal, onUpdate, ctx) => wait({ id: request.id, all: request.all, nonBlocking: request.nonBlocking, timeoutMs: request.timeoutMs, stopOnAttention: request.stopOnAttention }, signal, onUpdate, ctx),
 		});
 	}
 	const supervisorMetadata = childSupervisorMetadata(config);

@@ -112,7 +112,7 @@ describe("subagent_wait timeout contract", () => {
 			arm() { arms++; return { token: "must-not-arm", expiresAt: 0 }; },
 		});
 		await assert.rejects(
-			wait("wait", { id: "detached-run", nonBlocking: true, timeoutMs: 1_000 }, undefined, undefined, { hasUI: true } as never),
+			wait({ id: "detached-run", nonBlocking: true, timeoutMs: 1_000 }, undefined, undefined, { hasUI: true } as never),
 			/timeoutMs.*blocking waits/,
 		);
 		assert.equal(arms, 0);

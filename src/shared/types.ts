@@ -911,6 +911,7 @@ export interface SteeringRecoveryDescriptor {
 	absoluteDeadlineAt?: number;
 	initialToolBudget?: ResolvedToolBudget;
 	maxSubagentDepth: number;
+	usageBudget?: UsageBudgetConfig;
 	maxOutput?: MaxOutputConfig;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	launchResolvedExtensions?: LaunchResolvedChildExtensions;
@@ -1459,28 +1460,6 @@ export interface WaitCompletion {
 	workflowChildren?: WorkflowChildSummary;
 }
 
-export interface AgentCapabilitiesSnapshot {
-	agents: AgentCapabilityRow[];
-	restrictedCount: number;
-	capabilityCeilingSources?: string[];
-}
-
-export interface AgentCapabilityRow {
-	name: string;
-	description: string;
-	source: "builtin" | "package" | "user" | "project" | "runtime";
-	executable: boolean;
-	restrictionSources?: string[];
-	aliases?: string[];
-	runner: { type: "pi" } | { type: "external-cli"; adapter?: string; command: string; machine?: string; available: boolean; unavailableReason?: string; capabilities: ExternalCliCapabilities } | { type: "external-job"; provider: string; available?: boolean; capabilities: ExternalJobRunnerStatus["capabilities"] };
-	tools: { ambient: boolean; names: string[]; excludeTools?: string[]; mcpDirectTools: string[]; mutationTools?: string[] };
-	model?: { value?: string; fallbackModels?: string[]; thinking?: string | false; unavailable?: true };
-	execution?: { defaultAsync?: boolean; timeoutMs?: number; idleTimeoutMs?: number };
-	acceptance?: { policy?: AcceptanceInput; role?: AcceptanceRole };
-	output?: { path?: string; mode?: OutputMode };
-	extensions?: { names?: string[]; subagentOnly?: string[]; skills?: string[] };
-}
-
 export interface Details {
 	commands?: import("../runs/shared/child-commands.ts").ChildCommandSnapshot[];
 	mode: SubagentResultMode | "management";
@@ -1548,7 +1527,6 @@ export interface Details {
 	runFanoutBudget?: RunFanoutBudgetSnapshot;
 	runFanoutRejection?: RunFanoutRejection;
 	activeAsyncCapacity?: ActiveAsyncCapacitySnapshot;
-	agentCapabilities?: AgentCapabilitiesSnapshot;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	capabilityAudit?: SubagentCapabilityAudit;
 	/** Read-only recovery guidance; it never dispatches or authorizes a new effect. */
@@ -2153,6 +2131,8 @@ export interface AsyncStatus {
 		model?: string;
 		/** Model the child was launched on, recorded when its replies reported a different `model`; revival uses it. */
 		launchModel?: string;
+		/** Original level when a reply changed the displayed thinking. Null means the launch left it unset. */
+		launchThinking?: string | null;
 		/** Provider and model recorded on this child's latest own live assistant reply; never the requested model. */
 		resolvedModel?: { provider: string; model: string };
 		thinking?: string;
@@ -2354,6 +2334,8 @@ export interface ForegroundChildControl {
 	updatedAt: number;
 	currentActivityState?: ActivityState;
 	lastActivityAt?: number;
+	/** The child's latest progress report, from its `contact_supervisor` progress updates. */
+	progressText?: string;
 	currentTool?: string;
 	currentToolStartedAt?: number;
 	currentPath?: string;
@@ -2403,6 +2385,7 @@ export interface ForegroundRunControl {
 	description?: string;
 	currentActivityState?: ActivityState;
 	lastActivityAt?: number;
+	progressText?: string;
 	currentTool?: string;
 	currentToolStartedAt?: number;
 	currentPath?: string;
@@ -2794,7 +2777,8 @@ export interface ScheduledRunsConfig {
 export type FleetViewPlacement = "aboveEditor" | "belowEditor";
 export type AsyncWidgetLayout = "adaptive" | "rows";
 export type FastServiceTier = "priority" | "ultrafast";
-export type SessionSwitchAnswer = "take" | "leave" | "stay";
+export const SESSION_SWITCH_ANSWERS = ["take", "leave", "stay"] as const;
+export type SessionSwitchAnswer = typeof SESSION_SWITCH_ANSWERS[number];
 
 export const FLEET_KEYBINDING_ACTIONS = [
 	"close",
