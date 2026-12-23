@@ -12,7 +12,7 @@
 
 <https://github.com/chenhaoxiang/pi-subagents>
 
-源码候选 `0.91.0-fork.3` 完整合入社区 `main` 至 `5d9cde8a`（含正式 `v0.91.0` 及 2 个后续修复：Pi 1.10 按 MCP server 命名空间等待就绪、从 Pi settings 读取 `worktreeSetupHook`、file-lease/容量/resume 竞态加固、后台结果投递防丢失、`subagent_resume` 选项严格校验与 `pi-rust` 独立宿主识别等），同时保留我方 fork 的异构模型 fallback、基于活动的 `idleTimeoutMs`、runner/Pi 1.x 兼容、UNKNOWN 对账、MCP 就绪探测加固与保留 fork-copy 不自动清理等边界。源码同步不会迁移现有会话、等待记录或任务状态。
+源码候选 `0.91.0-fork.3` 完整合入社区 `main` 至 `5d9cde8a`（含正式 `v0.91.0` `ada4dc14` 的 Pi 1.10 按 MCP server 命名空间等待就绪、从 Pi settings 读取 `worktreeSetupHook`、file-lease/容量/resume 竞态加固、后台结果投递防丢失、`subagent_resume` 选项严格校验与 `pi-rust` 独立宿主识别，以及 tag 后 2 个提交：Windows 后台进程保活 `#3565` 与测试裕量 `#3567`），同时保留我方 fork 的异构模型 fallback、基于活动的 `idleTimeoutMs`、runner/Pi 1.x 兼容、UNKNOWN 对账、MCP 就绪探测加固与保留 fork-copy 不自动清理等边界。源码同步不会迁移现有会话、等待记录或任务状态。
 
 ## 发布版本与分支约定
 

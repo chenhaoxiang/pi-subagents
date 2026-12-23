@@ -1926,24 +1926,31 @@ function externalRunnerControlError(asyncDir: string, action: "steer" | "resume"
 }
 
 /** A resume's deadline: explicit timeout/idle override, else recovered or agent default; none under a workflow's absolute deadline. */
-function resolveResumeTimeout(
+export function resolveResumeTimeout(
 	params: SubagentParamsLike,
 	agentDefaultTimeoutMs: number | undefined,
-	input: { deps: ExecutorDeps; ctx: ExtensionContext; absoluteDeadlineAt?: number },
-	options?: { recoveryIdleTimeoutMs?: number; agentDefaultIdleTimeoutMs?: number },
+	input: { deps: Pick<ExecutorDeps, "config">; ctx: Pick<ExtensionContext, "hasUI">; absoluteDeadlineAt?: number },
+	options?: { allowIdleTimeout?: boolean; recoveryIdleTimeoutMs?: number; agentDefaultIdleTimeoutMs?: number },
 ): { timeoutMs?: number; idleTimeoutMs?: number; error?: string } {
 	if (input.absoluteDeadlineAt !== undefined) return {};
-	const hasExplicit = params.timeoutMs !== undefined || params.maxRuntimeMs !== undefined || params.idleTimeoutMs !== undefined;
+	const allowIdleTimeout = options?.allowIdleTimeout !== false;
+	const hasExplicit = params.timeoutMs !== undefined || params.maxRuntimeMs !== undefined || (allowIdleTimeout && params.idleTimeoutMs !== undefined);
 	const requested = hasExplicit
 		? params
-		: options?.recoveryIdleTimeoutMs !== undefined
+		: allowIdleTimeout && options?.recoveryIdleTimeoutMs !== undefined
 			? { ...params, idleTimeoutMs: options.recoveryIdleTimeoutMs }
-			: options?.agentDefaultIdleTimeoutMs !== undefined
+			: allowIdleTimeout && options?.agentDefaultIdleTimeoutMs !== undefined
 				? { ...params, idleTimeoutMs: options.agentDefaultIdleTimeoutMs }
 				: agentDefaultTimeoutMs !== undefined
 					? { ...params, timeoutMs: agentDefaultTimeoutMs }
 					: params;
-	return resolveSingleAgentLaunchTimeout(requested, true, resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs), input.ctx.hasUI === true, resolveConfigDefaultTimeoutMs(input.deps.config.idleTimeoutMs));
+	return resolveSingleAgentLaunchTimeout(
+		requested,
+		true,
+		resolveConfigDefaultTimeoutMs(input.deps.config.timeoutMs),
+		input.ctx.hasUI === true,
+		allowIdleTimeout ? resolveConfigDefaultTimeoutMs(input.deps.config.idleTimeoutMs) : undefined,
+	);
 }
 
 async function resumeExternalJobFollowUp(input: {
@@ -1995,7 +2002,7 @@ async function resumeExternalJobFollowUp(input: {
 		return { content: [{ type: "text", text: `Nested subagent resume blocked (depth=${depthState.depth}, max=${depthState.maxDepth}). Complete the follow-up directly instead.` }], isError: true, details: { mode: "management", results: [] } };
 	}
 	const topLevelResume = depthState.depth === 0 && !inheritedNestedRoute(input.deps) && !input.deps.state.workflowControllers?.has(input.target.runId);
-	const followUpTimeout = resolveResumeTimeout(input.params, input.baseAgentConfig.defaultTimeoutMs, input);
+	const followUpTimeout = resolveResumeTimeout(input.params, input.baseAgentConfig.defaultTimeoutMs, input, { allowIdleTimeout: false });
 	if (followUpTimeout.error) return managementError(followUpTimeout.error);
 	let activeAsyncCapacity: ActiveAsyncCapacityHandle | undefined;
 	try {

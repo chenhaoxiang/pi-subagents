@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	DEFAULT_FOREGROUND_TIMEOUT_MS,
+	resolveResumeTimeout,
 	resolveSingleAgentLaunchTimeout,
 } from "../../src/runs/foreground/subagent-executor.ts";
+import { RESUME_OPTION_KEYS } from "../../src/shared/resume-options.ts";
 import { DEFAULT_ASYNC_TIMEOUT_MS } from "../../src/runs/background/async-execution.ts";
 import { resolveConfigDefaultTimeoutMs } from "../../src/extension/config.ts";
 
@@ -176,5 +178,57 @@ describe("resolveConfigDefaultTimeoutMs", () => {
 		assert.equal(resolveConfigDefaultTimeoutMs(2_147_483_647), 2_147_483_647);
 		assert.equal(resolveConfigDefaultTimeoutMs(2_147_483_648), undefined);
 		assert.equal(resolveConfigDefaultTimeoutMs(Number.MAX_SAFE_INTEGER), undefined);
+	});
+});
+
+describe("resolveResumeTimeout", () => {
+	it("preserves hard deadlines on external-job follow-ups even when global config.idleTimeoutMs is set", () => {
+		const nonInteractive = { deps: { config: { idleTimeoutMs: 600_000 } }, ctx: { hasUI: false } };
+		assert.deepEqual(resolveResumeTimeout({}, undefined, nonInteractive, { allowIdleTimeout: false }), {
+			timeoutMs: DEFAULT_ASYNC_TIMEOUT_MS,
+		});
+
+		const withConfigTimeout = { deps: { config: { timeoutMs: 5_400_000, idleTimeoutMs: 600_000 } }, ctx: { hasUI: true } };
+		assert.deepEqual(resolveResumeTimeout({}, undefined, withConfigTimeout, { allowIdleTimeout: false }), {
+			timeoutMs: 5_400_000,
+		});
+
+		assert.deepEqual(resolveResumeTimeout({ timeoutMs: 90_000 }, undefined, withConfigTimeout, { allowIdleTimeout: false }), {
+			timeoutMs: 90_000,
+		});
+	});
+
+	it("applies idleTimeoutMs precedence on Pi revivals and exposes idleTimeoutMs in RESUME_OPTION_KEYS", () => {
+		assert.ok((RESUME_OPTION_KEYS as readonly string[]).includes("idleTimeoutMs"));
+
+		const withGlobalIdle = { deps: { config: { timeoutMs: 5_400_000, idleTimeoutMs: 600_000 } }, ctx: { hasUI: true } };
+		assert.deepEqual(
+			resolveResumeTimeout({ idleTimeoutMs: 120_000 }, 1_800_000, withGlobalIdle, {
+				recoveryIdleTimeoutMs: 300_000,
+				agentDefaultIdleTimeoutMs: 400_000,
+			}),
+			{ idleTimeoutMs: 120_000 },
+		);
+		assert.deepEqual(
+			resolveResumeTimeout({}, 1_800_000, withGlobalIdle, {
+				recoveryIdleTimeoutMs: 300_000,
+				agentDefaultIdleTimeoutMs: 400_000,
+			}),
+			{ idleTimeoutMs: 300_000 },
+		);
+		assert.deepEqual(
+			resolveResumeTimeout({}, 1_800_000, withGlobalIdle, {
+				agentDefaultIdleTimeoutMs: 400_000,
+			}),
+			{ idleTimeoutMs: 400_000 },
+		);
+		assert.deepEqual(
+			resolveResumeTimeout({}, 1_800_000, withGlobalIdle),
+			{ timeoutMs: 1_800_000 },
+		);
+		assert.deepEqual(
+			resolveResumeTimeout({}, undefined, withGlobalIdle),
+			{ idleTimeoutMs: 600_000 },
+		);
 	});
 });

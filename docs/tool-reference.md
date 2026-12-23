@@ -251,7 +251,7 @@ subagent_wait({ id: "1a2b3c4d", nonBlocking: true })
 | `all` | boolean | Wait for all work active when the call starts. |
 | `nonBlocking` | boolean | With `id`: return a subscription token at once and wake the session later. Needs a host with a UI. Not with `all`. |
 | `stopOnAttention` | boolean | A blocking wait returns when a run needs attention. `false` keeps waiting through that, except for a child's question. |
-| `timeoutMs` | integer ≥ 1 | How long to wait, default 60 minutes in this maintained fork (30 minutes upstream). When it elapses, the call returns a non-error `window_elapsed` result and the work keeps running. |
+| `timeoutMs` | integer ≥ 1 | How long to wait, default 60 minutes in this maintained fork (30 minutes upstream). Blocking waits only (rejected with `nonBlocking: true`). When it elapses, the call returns a non-error `window_elapsed` result and the work keeps running. |
 
 A wait also ends for a supervisor request, user input or abort. Other extensions can make their own background jobs visible to `subagent_wait`; see [extension-api.md](extension-api.md).
 
